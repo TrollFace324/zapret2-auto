@@ -11,6 +11,8 @@ readonly url="https://github.com/bol-van/zapret2/releases/download/$version/zapr
 readonly root=/opt/zapret2
 readonly unit=/etc/systemd/system/zapret2.service
 readonly ctl=/usr/local/sbin/zapret2
+readonly plugin=init.d/sysv/custom.d/40-zapret2-auto
+mode=
 stage=
 placed=0
 committed=0
@@ -85,6 +87,53 @@ add rule inet zapret2 probe tcp dport 443 ct original packets 1-20 queue num 300
 NFT
 }
 
+write_node() {
+    local dir=$1
+    [[ -r $dir/init.d/custom.d.examples.linux/40-webserver ]] ||
+        die 'Не найден официальный серверный профиль.'
+    [[ ! -e $dir/$plugin && ! -L $dir/$plugin && ! -e $dir/.client-config ]] ||
+        die 'Обнаружены файлы предыдущего переключения. Проверь каталог zapret2.'
+    cp -p "$dir/config" "$dir/.client-config"
+    cat > "$dir/config" <<'NODE'
+# zapret2-auto node
+. "$ZAPRET_BASE/config.default"
+FWTYPE=nftables
+NFQWS2_ENABLE=0
+DISABLE_IPV6=0
+FILTER_TTL_EXPIRED_ICMP=0
+ZAPRET2_NODE=1
+NODE
+    cat > "$dir/$plugin" <<'PLUGIN'
+# Load the server strategy from the verified release. Reserve the existing
+# unit's PID file and queue instead of launching a second client daemon.
+[ "${ZAPRET2_NODE:-}" = 1 ] || return 0
+DNUM_WEBSERVER=1
+QNUM_WEBSERVER=300
+WEBSERVER_PORTS=443
+. "$ZAPRET_BASE/init.d/custom.d.examples.linux/40-webserver"
+
+# Only connections initiated by remote clients to the local listener.
+# Do not queue locally initiated connections to a peer on the same port.
+zapret_custom_firewall_nft()
+{
+    nft -f - <<RULES
+add chain inet zapret2 node_in { type filter hook input priority 10; policy accept; }
+flush chain inet zapret2 node_in
+add rule inet zapret2 node_in iifname != "lo" tcp dport 443 ct direction original counter queue num 300 bypass
+add chain inet zapret2 node_out { type filter hook output priority 10; policy accept; }
+flush chain inet zapret2 node_out
+add rule inet zapret2 node_out oifname != "lo" tcp sport 443 ct direction reply meta mark and $DESYNC_MARK == 0 counter queue num 300 bypass
+RULES
+}
+
+zapret_custom_firewall_nft_flush()
+{
+    nft delete chain inet zapret2 node_in 2>/dev/null || :
+    nft delete chain inet zapret2 node_out 2>/dev/null || :
+}
+PLUGIN
+}
+
 write_checks() {
     cat > "$1/healthcheck" <<'CHECK'
 #!/usr/bin/env bash
@@ -106,8 +155,17 @@ ready() {
     if [[ -r $queue ]]; then
         awk '$1 == 300 && $2 == pid {ok=1} END {exit !ok}' pid="$pid" "$queue" || return 1
     fi
-    nft -n list table inet zapret2 2>/dev/null |
-        grep -Eq 'dport .*queue .*[^0-9]300([^0-9]|$)'
+    if grep -qx 'ZAPRET2_NODE=1' /opt/zapret2/config; then
+        grep -azqx -- '--server' "/proc/$pid/cmdline" || return 1
+        nft -n list chain inet zapret2 node_in 2>/dev/null |
+            grep -Eq 'tcp dport 443 .*queue .*[^0-9]300([^0-9]|$)' || return 1
+        nft -n list chain inet zapret2 node_out 2>/dev/null |
+            grep -Eq 'tcp sport 443 .*queue .*[^0-9]300([^0-9]|$)' || return 1
+    else
+        nft -n list table inet zapret2 2>/dev/null |
+            grep -Eq 'dport .*queue .*[^0-9]300([^0-9]|$)' || return 1
+    fi
+    return 0
 }
 for ((i=0; i<30; i++)); do
     if ready; then exit 0; fi
@@ -139,6 +197,17 @@ esac
 state=$(systemctl is-active "$unit" || :)
 boot=$(systemctl is-enabled "$unit" || :)
 printf 'Состояние — %s\nАвтозапуск — %s\n' "$state" "$boot"
+if grep -qx 'ZAPRET2_NODE=1' /opt/zapret2/config; then
+    echo 'Режим — node (вход TCP 443)'
+    if [[ $state == active ]]; then
+        for chain in node_in node_out; do
+            nft -n list chain inet zapret2 "$chain" |
+                awk -v name="$chain" '/counter packets/ {for(i=1;i<=NF;i++) if($i=="packets") print name, $(i+1), "packets,", $(i+3), "bytes"}'
+        done
+    fi
+else
+    echo 'Режим — client (исходящие запросы)'
+fi
 case $state in
     active) /opt/zapret2/healthcheck ;;
     inactive) ;;
@@ -148,8 +217,73 @@ CONTROL
     chmod 0755 "$1"
 }
 
+switch_profile() (
+    local previous=client running=0 enabled=0 backup
+    [[ $(<"$root/.zapret2-auto") == "$version" ]] || die 'Другая версия zapret2. Автоматическая смена режима отменена.'
+    if grep -qx 'ZAPRET2_NODE=1' "$root/config"; then previous=node; fi
+    if [[ $previous == "$mode" ]]; then "$ctl" on; exit 0; fi
+    [[ -f $root/config && ! -L $root/config && -f $root/healthcheck ]] ||
+        die 'Неподдерживаемая структура установки.'
+    if [[ $mode == node ]]; then
+        [[ ! -e $root/.client-config && ! -L $root/.client-config ]] || die 'Уже есть сохранённый профиль.'
+        if [[ -n $(find "$root/init.d/sysv/custom.d" -maxdepth 1 -type f ! -name '.*' -print -quit) ]]; then
+            die 'Обнаружены дополнительные скрипты custom.d. Проверь их перед переключением.'
+        fi
+    else
+        [[ -f $root/.client-config && -f $root/$plugin ]] || die 'Нет сохранённого профиля клиента.'
+    fi
+    systemctl is-active --quiet zapret2.service && running=1
+    systemctl is-enabled --quiet zapret2.service && enabled=1
+    backup=$(mktemp -d /opt/.zapret2-switch.XXXXXXXX)
+    cp -p "$root/config" "$root/healthcheck" "$ctl" "$backup/"
+    if [[ $previous == node ]]; then cp -p "$root/.client-config" "$root/$plugin" "$backup/"; fi
+    # Called by the EXIT trap in this subshell on a failed profile switch.
+    # shellcheck disable=SC2317
+    undo_switch() {
+        local rc=$?
+        trap - EXIT INT TERM
+        set +e
+        echo 'Возвращаю предыдущий профиль zapret2.' >&2
+        systemctl stop zapret2.service
+        cp -p "$backup/config" "$backup/healthcheck" "$root/"
+        cp -p "$backup/zapret2" "$ctl"
+        if [[ $previous == node ]]; then
+            cp -p "$backup/.client-config" "$root/"
+            cp -p "$backup/40-zapret2-auto" "$root/$plugin"
+        else
+            rm -f -- "$root/$plugin" "$root/.client-config"
+        fi
+        if (( ! enabled )); then systemctl disable zapret2.service; fi
+        systemctl reset-failed zapret2.service 2>/dev/null
+        if (( running )); then systemctl start zapret2.service; fi
+        echo "Резервная копия — $backup" >&2
+        exit "$rc"
+    }
+    systemctl stop zapret2.service
+    trap undo_switch EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ $mode == node ]]; then
+        write_node "$root"
+    else
+        mv -T -- "$root/.client-config" "$root/config"
+        rm -f -- "$root/$plugin"
+    fi
+    write_checks "$root"
+    write_control "$ctl"
+    "$ctl" on
+    trap - EXIT INT TERM
+    rm -rf -- "$backup"
+)
+
 main() {
-    (( $# == 0 )) || die 'Установщик запускается без аргументов.'
+    (( $# <= 1 )) || die 'Укажи --node или --client.'
+    case ${1:-} in
+        --node) mode=node ;;
+        --client) mode=client ;;
+        '') ;;
+        *) die 'Укажи --node или --client.' ;;
+    esac
     (( EUID == 0 )) || die 'Выполни sudo -i и запусти команду установки повторно.'
     if [[ $(uname -s) != Linux || ! -d /run/systemd/system ]] || ! has systemctl; then
         die 'Нужен Linux с запущенным systemd.'
@@ -158,6 +292,7 @@ main() {
     exec 9>/run/zapret2-auto.lock
     flock -n 9 || die 'Установка уже выполняется.'
     if [[ -f $root/.zapret2-auto && -x $ctl && -f $unit ]]; then
+        if [[ -n $mode ]]; then switch_profile; return; fi
         echo "zapret2 $(<"$root/.zapret2-auto") уже установлен. Настройки сохранены."
         "$ctl" status
         return
@@ -191,6 +326,7 @@ main() {
         "$tree/config.default" > "$tree/config"
     grep -qx 'NFQWS2_ENABLE=1' "$tree/config"
     grep -qx 'FWTYPE=nftables' "$tree/config"
+    if [[ $mode == node ]]; then write_node "$tree"; fi
     chmod 0755 "$tree"
     write_checks "$tree"
     write_control "$stage/cli"
@@ -216,6 +352,7 @@ main() {
     systemctl is-enabled --quiet zapret2.service
     committed=1
     echo 'Готово. Служба запущена, автозапуск включён.'
+    "$ctl" status
     echo 'Управление — zapret2 status | on | off | start | stop | restart | logs'
 }
 

@@ -21,6 +21,29 @@ check() {
     fi
 }
 
+if [[ ${2:-} == --node ]]; then
+    bash ./install.sh --node
+    check active enabled
+    nft -n list chain inet zapret2 node_in | grep 'tcp dport 443 .*queue '
+    nft -n list chain inet zapret2 node_out | grep 'tcp sport 443 .*queue '
+    zapret2 off
+    check inactive disabled
+    bash ./install.sh --client
+    check active enabled
+    echo '# client settings' >> /opt/zapret2/config
+    hash=$(sha256sum /opt/zapret2/config)
+    bash ./install.sh --node
+    check active enabled
+    grep -qx 'ZAPRET2_NODE=1' /opt/zapret2/config
+    bash ./install.sh --client
+    check active enabled
+    [[ $(sha256sum /opt/zapret2/config) == "$hash" ]]
+    zapret2 off
+    check inactive disabled
+    echo PASS
+    exit 0
+fi
+
 bash ./install.sh
 check active enabled
 zapret2 restart
