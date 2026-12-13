@@ -15,6 +15,7 @@ readonly plugin=init.d/sysv/custom.d/40-zapret2-auto
 readonly default_port=443
 node_port=$default_port
 mode=
+youtube=
 stage=
 placed=0
 committed=0
@@ -159,6 +160,54 @@ zapret_custom_firewall_nft_flush()
 PLUGIN
 }
 
+# Each circular instance keeps its own counters per full hostname. Give the
+# detector both directions, then limit packet changes to outbound handshakes.
+youtube_rules() {
+    local family frag standard
+    for family in 4 6; do
+        echo "--filter-tcp=443 --filter-l3=ipv$family --filter-l7=tls --hostlist-domains=googlevideo.com"
+        echo "--out-range=-s17844 --in-range=-s5556 --lua-desync=circular:key=yt_tcp$family:reqhost:fails=2:time=60:retrans=2:maxseq=16384"
+        echo '--in-range=x --payload=tls_client_hello'
+        echo '--lua-desync=multidisorder:pos=1,midsld:strategy=1'
+        echo '--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000:strategy=2 --lua-desync=multidisorder:pos=1,midsld:strategy=2 --new'
+
+        echo "--filter-udp=443 --filter-l3=ipv$family --filter-l7=quic --hostlist-domains=googlevideo.com"
+        echo "--out-range=-n5 --in-range=-n3 --lua-desync=circular:key=yt_udp$family:reqhost:fails=2:time=60:udp_out=4:udp_in=1"
+        echo '--in-range=x --payload=quic_initial'
+        # Fragmentation was more reliable on IPv6. Keep the upstream default
+        # first on IPv4. Pair send and drop within the same strategy.
+        if [[ $family == 6 ]]; then frag=1; standard=2; else frag=2; standard=1; fi
+        echo "--lua-desync=send:ipfrag:ipfrag_pos_udp=16:strategy=$frag --lua-desync=drop:strategy=$frag"
+        echo "--lua-desync=fake:blob=fake_default_quic:repeats=6:strategy=$standard --new"
+    done
+}
+
+# Keep the original NFQWS2_OPT intact, including local customizations.
+# Reject broken markers rather than deleting an unbounded part of the config.
+render_client() {
+    local input=$1 output=$2 setting=$3
+    cp -p "$input" "$output"
+    awk '
+        $0 == "# BEGIN zapret2-auto youtube" { if (seen++) exit 2; inside=1; next }
+        $0 == "# END zapret2-auto youtube" { if (!inside) exit 2; inside=0; next }
+        !inside { print }
+        END { if (inside) exit 2 }
+    ' "$input" > "$output" || die 'Повреждён блок YouTube в конфигурации zapret2.'
+    if [[ $setting == on ]]; then
+        grep -qx 'MODE_FILTER=none' "$output" ||
+            die 'Профиль YouTube рассчитан на стандартный клиент с MODE_FILTER=none. Настройки фильтрации оставлены без изменений.'
+        {
+            echo '# BEGIN zapret2-auto youtube'
+            echo 'NFQWS2_OPT="'
+            youtube_rules
+            # Expand the original options at service startup.
+            echo "\$NFQWS2_OPT\""
+            echo '# END zapret2-auto youtube'
+        } >> "$output"
+    fi
+    sh -n "$output"
+}
+
 write_checks() {
     cat > "$1/healthcheck" <<'CHECK'
 #!/usr/bin/env bash
@@ -191,6 +240,12 @@ ready() {
     else
         nft -n list table inet zapret2 2>/dev/null |
             grep -Eq 'dport .*queue .*[^0-9]300([^0-9]|$)' || return 1
+        if grep -qx '# BEGIN zapret2-auto youtube' /opt/zapret2/config; then
+            local key
+            for key in tcp4 tcp6 udp4 udp6; do
+                grep -azq "^--lua-desync=circular:key=yt_$key:" "/proc/$pid/cmdline" || return 1
+            done
+        fi
     fi
     return 0
 }
@@ -235,6 +290,9 @@ if grep -qx 'ZAPRET2_NODE=1' /opt/zapret2/config; then
     fi
 else
     echo 'Режим — client (исходящие запросы)'
+    if grep -qx '# BEGIN zapret2-auto youtube' /opt/zapret2/config; then
+        echo 'YouTube — адаптивный профиль для googlevideo.com (TCP и QUIC, IPv4 и IPv6)'
+    fi
 fi
 case $state in
     active) /opt/zapret2/healthcheck ;;
@@ -246,10 +304,10 @@ CONTROL
 }
 
 switch_profile() (
-    local previous=client running=0 enabled=0 backup
+    local previous=client running=0 enabled=0 backup candidate='' source_config
     [[ $(<"$root/.zapret2-auto") == "$version" ]] || die 'Другая версия zapret2. Автоматическая смена режима отменена.'
     if grep -qx 'ZAPRET2_NODE=1' "$root/config"; then previous=node; fi
-    if [[ $previous == "$mode" ]] &&
+    if [[ $previous == "$mode" && -z $youtube ]] &&
         { [[ $mode == client ]] || grep -qx "ZAPRET2_NODE_PORT=$node_port" "$root/config"; }; then
         "$ctl" on
         exit 0
@@ -262,8 +320,19 @@ switch_profile() (
             die 'Обнаружены дополнительные скрипты custom.d. Проверь их перед переключением.'
         fi
     else
-        [[ -f $root/.client-config && -f $root/$plugin && ! -L $root/$plugin ]] ||
+        [[ -f $root/.client-config && ! -L $root/.client-config && -f $root/$plugin && ! -L $root/$plugin ]] ||
             die 'Не найден сохранённый профиль клиента или скрипт ноды.'
+    fi
+    if [[ -n $youtube ]]; then
+        source_config=$root/config
+        if [[ $previous == node ]]; then source_config=$root/.client-config; fi
+        candidate=$(mktemp "$root/.youtube.XXXXXXXX")
+        trap 'rm -f -- "$candidate"' EXIT
+        render_client "$source_config" "$candidate" "$youtube"
+        if [[ $previous == client ]] && cmp -s "$root/config" "$candidate"; then
+            "$ctl" on
+            exit 0
+        fi
     fi
     systemctl is-active --quiet zapret2.service && running=1
     systemctl is-enabled --quiet zapret2.service && enabled=1
@@ -276,6 +345,7 @@ switch_profile() (
         local rc=$?
         trap - EXIT INT TERM
         set +e
+        if [[ -n $candidate ]]; then rm -f -- "$candidate"; fi
         echo 'Возвращаю предыдущий профиль zapret2.' >&2
         systemctl stop zapret2.service
         cp -p "$backup/config" "$backup/healthcheck" "$root/"
@@ -298,10 +368,11 @@ switch_profile() (
     trap 'exit 143' TERM
     if [[ $mode == node ]]; then
         write_node "$root" "$previous"
-    else
+    elif [[ $previous == node ]]; then
         mv -T -- "$root/.client-config" "$root/config"
         rm -f -- "$root/$plugin"
     fi
+    if [[ -n $candidate ]]; then mv -T -- "$candidate" "$root/config"; fi
     write_checks "$root"
     write_control "$ctl"
     "$ctl" on
@@ -310,12 +381,15 @@ switch_profile() (
 )
 
 main() {
-    (( $# <= 1 )) || die 'Укажи --node или --client.'
+    local usage='Укажи --node, --client, --youtube или --no-youtube.'
+    (( $# <= 1 )) || die "$usage"
     case ${1:-} in
         --node) mode=node ;;
         --client) mode=client ;;
+        --youtube) mode=client; youtube=on ;;
+        --no-youtube) mode=client; youtube=off ;;
         '') ;;
-        *) die 'Укажи --node или --client.' ;;
+        *) die "$usage" ;;
     esac
     (( EUID == 0 )) || die 'Выполни sudo -i и запусти команду установки повторно.'
     if [[ $(uname -s) != Linux || ! -d /run/systemd/system ]] || ! has systemctl; then
@@ -360,7 +434,12 @@ main() {
         "$tree/config.default" > "$tree/config"
     grep -qx 'NFQWS2_ENABLE=1' "$tree/config"
     grep -qx 'FWTYPE=nftables' "$tree/config"
-    if [[ $mode == node ]]; then write_node "$tree"; fi
+    if [[ $mode == node ]]; then
+        write_node "$tree"
+    elif [[ $youtube != off ]]; then
+        render_client "$tree/config" "$tree/.youtube" on
+        mv -T -- "$tree/.youtube" "$tree/config"
+    fi
     chmod 0755 "$tree"
     write_checks "$tree"
     write_control "$stage/cli"

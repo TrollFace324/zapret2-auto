@@ -56,6 +56,23 @@ fi
 
 bash ./install.sh
 check active enabled
+zapret2 status | grep -F 'googlevideo.com'
+echo '# user settings' >> /opt/zapret2/config
+bash ./install.sh --no-youtube
+check active enabled
+if grep -q '^# BEGIN zapret2-auto youtube' /opt/zapret2/config; then exit 1; fi
+grep -qx '# user settings' /opt/zapret2/config
+bash ./install.sh --youtube
+check active enabled
+hash=$(sha256sum /opt/zapret2/config)
+pid=$(cat /run/nfqws2_1.pid)
+bash ./install.sh --youtube
+[[ $(sha256sum /opt/zapret2/config) == "$hash" && $(cat /run/nfqws2_1.pid) == "$pid" ]]
+bash ./install.sh --node <<< ''
+check_port 443
+bash ./install.sh --client
+check active enabled
+[[ $(sha256sum /opt/zapret2/config) == "$hash" ]]
 zapret2 restart
 check active enabled
 zapret2 stop
