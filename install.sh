@@ -12,6 +12,8 @@ readonly root=/opt/zapret2
 readonly unit=/etc/systemd/system/zapret2.service
 readonly ctl=/usr/local/sbin/zapret2
 readonly plugin=init.d/sysv/custom.d/40-zapret2-auto
+readonly default_port=443
+node_port=$default_port
 mode=
 stage=
 placed=0
@@ -19,6 +21,24 @@ committed=0
 
 die() { printf 'Ошибка — %s\n' "$*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
+
+choose_node_port() {
+    local answer retry=0
+    while true; do
+        printf 'Введите TCP-порт ноды [%s] → ' "$default_port" >&2
+        if ! read -r answer && [[ -z $answer ]]; then
+            if (( retry )) || [[ -t 0 ]]; then die 'Ввод порта прерван.'; fi
+        fi
+        answer=${answer:-$default_port}
+        if [[ $answer =~ ^[0-9]{1,5}$ ]] && (( 10#$answer >= 1 && 10#$answer <= 65535 )); then
+            node_port=$((10#$answer))
+            printf 'Выбран TCP-порт %s.\n' "$node_port"
+            return
+        fi
+        echo 'Укажи целое число от 1 до 65535 или нажми Enter для выбора 443.' >&2
+        retry=1
+    done
+}
 
 cleanup() {
     local rc=$?
@@ -80,21 +100,22 @@ check_network() {
         die 'Очередь NFQUEUE 300 уже используется.'
     fi
     # --check validates a transaction without installing any rules.
-    nft --check -f - <<'NFT' || die 'Ядро не поддерживает необходимые правила nftables/NFQUEUE.'
+    nft --check -f - <<NFT || die 'Ядро не поддерживает необходимые правила nftables/NFQUEUE.'
 add table inet zapret2
 add chain inet zapret2 probe
-add rule inet zapret2 probe tcp dport 443 ct original packets 1-20 queue num 300 bypass
+add rule inet zapret2 probe tcp dport $node_port ct original packets 1-20 queue num 300 bypass
 NFT
 }
 
 write_node() {
-    local dir=$1
+    local dir=$1 previous=${2:-client}
     [[ -r $dir/init.d/custom.d.examples.linux/40-webserver ]] ||
         die 'Не найден официальный серверный профиль.'
-    [[ ! -e $dir/$plugin && ! -L $dir/$plugin && ! -e $dir/.client-config ]] ||
-        die 'Обнаружены файлы предыдущего переключения. Проверь каталог zapret2.'
-    cp -p "$dir/config" "$dir/.client-config"
-    cat > "$dir/config" <<'NODE'
+    if [[ $previous != node ]]; then
+        [[ ! -e $dir/$plugin && ! -L $dir/$plugin && ! -e $dir/.client-config ]] ||
+            die 'Обнаружены файлы предыдущего переключения. Проверь каталог zapret2.'
+        cp -p "$dir/config" "$dir/.client-config"
+        cat > "$dir/config" <<'NODE'
 # zapret2-auto node
 . "$ZAPRET_BASE/config.default"
 FWTYPE=nftables
@@ -103,13 +124,17 @@ DISABLE_IPV6=0
 FILTER_TTL_EXPIRED_ICMP=0
 ZAPRET2_NODE=1
 NODE
+    fi
+    # Also migrate profiles that hardcoded 443 in the plugin.
+    sed -i -e '/^ZAPRET2_NODE_PORT=/d' \
+        -e "/^ZAPRET2_NODE=1$/a ZAPRET2_NODE_PORT=$node_port" "$dir/config"
     cat > "$dir/$plugin" <<'PLUGIN'
 # Load the server strategy from the verified release. Reserve the existing
 # unit's PID file and queue instead of launching a second client daemon.
 [ "${ZAPRET2_NODE:-}" = 1 ] || return 0
 DNUM_WEBSERVER=1
 QNUM_WEBSERVER=300
-WEBSERVER_PORTS=443
+WEBSERVER_PORTS=$ZAPRET2_NODE_PORT
 . "$ZAPRET_BASE/init.d/custom.d.examples.linux/40-webserver"
 
 # Only connections initiated by remote clients to the local listener.
@@ -119,10 +144,10 @@ zapret_custom_firewall_nft()
     nft -f - <<RULES
 add chain inet zapret2 node_in { type filter hook input priority 10; policy accept; }
 flush chain inet zapret2 node_in
-add rule inet zapret2 node_in iifname != "lo" tcp dport 443 ct direction original counter queue num 300 bypass
+add rule inet zapret2 node_in iifname != "lo" tcp dport $ZAPRET2_NODE_PORT ct direction original counter queue num 300 bypass
 add chain inet zapret2 node_out { type filter hook output priority 10; policy accept; }
 flush chain inet zapret2 node_out
-add rule inet zapret2 node_out oifname != "lo" tcp sport 443 ct direction reply meta mark and $DESYNC_MARK == 0 counter queue num 300 bypass
+add rule inet zapret2 node_out oifname != "lo" tcp sport $ZAPRET2_NODE_PORT ct direction reply meta mark and $DESYNC_MARK == 0 counter queue num 300 bypass
 RULES
 }
 
@@ -148,7 +173,7 @@ if [[ ${1:-} == cleanup ]]; then
 fi
 queue=/proc/net/netfilter/nfnetlink_queue
 ready() {
-    local pid
+    local pid port
     [[ -r /run/nfqws2_1.pid ]] && read -r pid < /run/nfqws2_1.pid || return 1
     [[ $pid =~ ^[0-9]+$ && -r /proc/$pid/comm ]] || return 1
     [[ $(<"/proc/$pid/comm") == nfqws2 ]] || return 1
@@ -156,11 +181,13 @@ ready() {
         awk '$1 == 300 && $2 == pid {ok=1} END {exit !ok}' pid="$pid" "$queue" || return 1
     fi
     if grep -qx 'ZAPRET2_NODE=1' /opt/zapret2/config; then
+        port=$(sed -n 's/^ZAPRET2_NODE_PORT=//p' /opt/zapret2/config)
+        [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || return 1
         grep -azqx -- '--server' "/proc/$pid/cmdline" || return 1
         nft -n list chain inet zapret2 node_in 2>/dev/null |
-            grep -Eq 'tcp dport 443 .*queue .*[^0-9]300([^0-9]|$)' || return 1
+            grep -Eq "tcp dport $port .*queue .*[^0-9]300([^0-9]|$)" || return 1
         nft -n list chain inet zapret2 node_out 2>/dev/null |
-            grep -Eq 'tcp sport 443 .*queue .*[^0-9]300([^0-9]|$)' || return 1
+            grep -Eq "tcp sport $port .*queue .*[^0-9]300([^0-9]|$)" || return 1
     else
         nft -n list table inet zapret2 2>/dev/null |
             grep -Eq 'dport .*queue .*[^0-9]300([^0-9]|$)' || return 1
@@ -198,7 +225,8 @@ state=$(systemctl is-active "$unit" || :)
 boot=$(systemctl is-enabled "$unit" || :)
 printf 'Состояние — %s\nАвтозапуск — %s\n' "$state" "$boot"
 if grep -qx 'ZAPRET2_NODE=1' /opt/zapret2/config; then
-    echo 'Режим — node (вход TCP 443)'
+    port=$(sed -n 's/^ZAPRET2_NODE_PORT=//p' /opt/zapret2/config)
+    printf 'Режим — node (вход TCP %s)\n' "$port"
     if [[ $state == active ]]; then
         for chain in node_in node_out; do
             nft -n list chain inet zapret2 "$chain" |
@@ -221,16 +249,21 @@ switch_profile() (
     local previous=client running=0 enabled=0 backup
     [[ $(<"$root/.zapret2-auto") == "$version" ]] || die 'Другая версия zapret2. Автоматическая смена режима отменена.'
     if grep -qx 'ZAPRET2_NODE=1' "$root/config"; then previous=node; fi
-    if [[ $previous == "$mode" ]]; then "$ctl" on; exit 0; fi
+    if [[ $previous == "$mode" ]] &&
+        { [[ $mode == client ]] || grep -qx "ZAPRET2_NODE_PORT=$node_port" "$root/config"; }; then
+        "$ctl" on
+        exit 0
+    fi
     [[ -f $root/config && ! -L $root/config && -f $root/healthcheck ]] ||
         die 'Неподдерживаемая структура установки.'
-    if [[ $mode == node ]]; then
+    if [[ $previous == client ]]; then
         [[ ! -e $root/.client-config && ! -L $root/.client-config ]] || die 'Уже есть сохранённый профиль.'
         if [[ -n $(find "$root/init.d/sysv/custom.d" -maxdepth 1 -type f ! -name '.*' -print -quit) ]]; then
             die 'Обнаружены дополнительные скрипты custom.d. Проверь их перед переключением.'
         fi
     else
-        [[ -f $root/.client-config && -f $root/$plugin ]] || die 'Нет сохранённого профиля клиента.'
+        [[ -f $root/.client-config && -f $root/$plugin && ! -L $root/$plugin ]] ||
+            die 'Не найден сохранённый профиль клиента или скрипт ноды.'
     fi
     systemctl is-active --quiet zapret2.service && running=1
     systemctl is-enabled --quiet zapret2.service && enabled=1
@@ -264,7 +297,7 @@ switch_profile() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if [[ $mode == node ]]; then
-        write_node "$root"
+        write_node "$root" "$previous"
     else
         mv -T -- "$root/.client-config" "$root/config"
         rm -f -- "$root/$plugin"
@@ -288,6 +321,7 @@ main() {
     if [[ $(uname -s) != Linux || ! -d /run/systemd/system ]] || ! has systemctl; then
         die 'Нужен Linux с запущенным systemd.'
     fi
+    if [[ $mode == node ]]; then choose_node_port; fi
     has flock || die 'Для блокировки установки нужен flock из util-linux.'
     exec 9>/run/zapret2-auto.lock
     flock -n 9 || die 'Установка уже выполняется.'
