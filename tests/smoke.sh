@@ -3,90 +3,84 @@
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd "$(dirname "$0")/.."
-if [[ ${1:-} != --disposable-vm || $EUID != 0 || -e /opt/zapret2 ]]; then
+if [[ $# != 1 || ${1:-} != --disposable-vm || $EUID != 0 || -e /opt/zapret2 ]]; then
     echo 'Нужна чистая тестовая ВМ. Запуск от root с флагом --disposable-vm.' >&2
     exit 2
 fi
 
+config=/opt/zapret2/config
 check() {
-    local state boot
+    local state boot expected count pid key
     state=$(systemctl is-active zapret2 || :)
     boot=$(systemctl is-enabled zapret2 || :)
     [[ $state == "$1" && $boot == "$2" ]]
-    zapret2 status
+    if [[ $3 == on ]]; then
+        expected='YouTube — включён'
+        count=1
+    else
+        expected='YouTube — выключен'
+        count=0
+    fi
+    zapret2 status | grep -F "$expected"
+    zapret2 youtube status | grep -F "$expected"
+    [[ $(grep -cx '# BEGIN zapret2-auto youtube' "$config" || :) == "$count" ]]
+    [[ $(grep -cx '# END zapret2-auto youtube' "$config" || :) == "$count" ]]
     if [[ $state == inactive ]]; then
         local rules
         rules=$(nft list table inet zapret2 2>/dev/null || :)
         [[ $rules != *'queue '* && ! -e /run/nfqws2_1.pid ]]
+    else
+        pid=$(cat /run/nfqws2_1.pid)
+        [[ -r /proc/$pid/cmdline ]]
+        for key in tcp4 tcp6 udp4 udp6; do
+            [[ $(grep -azc "^--lua-desync=circular:key=yt_$key:" "/proc/$pid/cmdline" || :) == "$count" ]]
+        done
     fi
 }
 
-check_port() {
-    local port=$1
-    check active enabled
-    grep -qx "ZAPRET2_NODE_PORT=$port" /opt/zapret2/config
-    zapret2 status | grep -F "(вход TCP $port)"
-    [[ $(nft -n list chain inet zapret2 node_in | sed -n 's/.*tcp dport \([0-9]*\) .*queue .*/\1/p') == "$port" ]]
-    [[ $(nft -n list chain inet zapret2 node_out | sed -n 's/.*tcp sport \([0-9]*\) .*queue .*/\1/p') == "$port" ]]
-}
-
-if [[ ${2:-} == --node ]]; then
-    bash ./install.sh --node <<< ''
-    check_port 443
-    zapret2 off
-    check inactive disabled
-    bash ./install.sh --client
-    check active enabled
-    echo '# client settings' >> /opt/zapret2/config
-    hash=$(sha256sum /opt/zapret2/config)
-    bash ./install.sh --node <<< $'0\n65536\nabc\n8443'
-    check_port 8443
-    echo '# node settings' >> /opt/zapret2/config
-    bash ./install.sh --node <<< ''
-    check_port 443
-    grep -qx '# node settings' /opt/zapret2/config
-    bash ./install.sh --client
-    check active enabled
-    [[ $(sha256sum /opt/zapret2/config) == "$hash" ]]
-    zapret2 off
-    check inactive disabled
-    echo PASS
-    exit 0
-fi
-
 bash ./install.sh
-check active enabled
-zapret2 status | grep -F 'googlevideo.com'
-echo '# user settings' >> /opt/zapret2/config
-bash ./install.sh --no-youtube
-check active enabled
-if grep -q '^# BEGIN zapret2-auto youtube' /opt/zapret2/config; then exit 1; fi
-grep -qx '# user settings' /opt/zapret2/config
-bash ./install.sh --youtube
-check active enabled
-hash=$(sha256sum /opt/zapret2/config)
+check active enabled on
+hash=$(sha256sum "$config")
 pid=$(cat /run/nfqws2_1.pid)
-bash ./install.sh --youtube
-[[ $(sha256sum /opt/zapret2/config) == "$hash" && $(cat /run/nfqws2_1.pid) == "$pid" ]]
-bash ./install.sh --node <<< ''
-check_port 443
-bash ./install.sh --client
-check active enabled
-[[ $(sha256sum /opt/zapret2/config) == "$hash" ]]
+for flag in --node --client --youtube --no-youtube --unknown; do
+    if bash ./install.sh "$flag" </dev/null; then
+        echo "Установщик принял недопустимый флаг $flag" >&2
+        exit 1
+    fi
+done
+zapret2 youtube on
+[[ $(sha256sum "$config") == "$hash" && $(cat /run/nfqws2_1.pid) == "$pid" ]]
+
+echo '# user settings' >> "$config"
+zapret2 youtube off
+check active enabled off
+grep -qx '# user settings' "$config"
+zapret2 youtube on
+check active enabled on
 zapret2 restart
-check active enabled
+check active enabled on
 zapret2 stop
-check inactive enabled
+zapret2 youtube off
+check inactive enabled off
 zapret2 start
-check active enabled
+check active enabled off
 zapret2 off
-check inactive disabled
-echo '# smoke test' >> /opt/zapret2/config
+zapret2 youtube on
+check inactive disabled on
+zapret2 youtube off
+check inactive disabled off
+
+hash=$(sha256sum "$config")
 bash ./install.sh
-grep -qx '# smoke test' /opt/zapret2/config
-check inactive disabled
+check inactive disabled off
+[[ $(sha256sum "$config") == "$hash" ]]
+grep -qx '# user settings' "$config"
+zapret2 start
+check active disabled off
+zapret2 youtube on
+check active disabled on
 zapret2 on
-check active enabled
+check active enabled on
 zapret2 off
-check inactive disabled
+check inactive disabled on
 echo PASS
