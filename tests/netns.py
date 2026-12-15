@@ -18,6 +18,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parents[1]))
@@ -31,6 +32,8 @@ ECHO = "93.184.216.35"
 SILENT = "93.184.216.36"
 PRIVATE = "10.230.0.2"
 HOST = "r1.googlevideo.com"
+RETRY = "retry.googlevideo.com"
+LARGE = b"HTTP/1.1 200 OK\r\nContent-Length: 40960\r\n\r\n" + b"x" * 40960
 
 
 def command(*args):
@@ -55,6 +58,17 @@ async def origin():
             assert data.startswith(b"GET /clip ")
             with open("requests", "ab") as log:
                 log.write(b"1")
+            if RETRY.encode() in data and writer.get_extra_info("sockname")[0] == IP4:
+                # This endpoint serves a clip but goes silent on the next one.
+                writer.write(LARGE)
+                await writer.drain()
+                another = await reader.readuntil(b"\r\n\r\n")
+                assert another.startswith(b"GET /next ")
+                with open("requests", "ab") as log:
+                    log.write(b"2")
+                with contextlib.suppress(ConnectionError):
+                    await reader.read()
+                return
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
             await writer.drain()
         finally:
@@ -103,10 +117,21 @@ def client(addr, name):
             assert s.makefile("rb").read() == payload
         else:
             ctx = ssl.create_default_context(cafile="cert.pem")
-            host = HOST if name == "marked" else name
+            host = {"marked": HOST, "idle": RETRY}.get(name, name)
             with ctx.wrap_socket(s, server_hostname=host) as stream:
                 stream.sendall(b"GET /clip HTTP/1.1\r\nHost: " + host.encode() + b"\r\n\r\n")
-                assert stream.makefile("rb").read().endswith(b"\r\n\r\nOK")
+                with stream.makefile("rb") as incoming:
+                    if name == "idle":
+                        assert incoming.read(len(LARGE)) == LARGE
+                        time.sleep(race.QUIET_INTERVAL + .15)
+                        stream.sendall(b"GET /next HTTP/1.1\r\nHost: " + host.encode()
+                                       + b"\r\nX-Pad: " + b"a" * 2048 + b"\r\n\r\n")
+                        start = time.monotonic()
+                        with contextlib.suppress(ConnectionResetError, ssl.SSLEOFError):
+                            assert not incoming.read(1)
+                        assert .65 < time.monotonic() - start < 3
+                    else:
+                        assert incoming.read().endswith(b"\r\n\r\nOK")
 
 
 def counter():
@@ -125,19 +150,23 @@ async def exercise(scope):
     race.RUNTIME = fw.RUN / "zapret2-race"
     race.TRANSPARENT_OFF = fw.ROOT / ".transparent-off"
     race.FIRST_REPLY_FLAG = fw.ROOT / ".race-first-reply"
+    race.REUSE_FLAG = fw.ROOT / ".race-reuse"
     race.RUNTIME.mkdir()
     (fw.RUN / "zapret2-race.ready").touch()
     race.race_enabled = lambda: True
     attempts = []
+    delay_ipv6 = False
     real_dial = race.dial
 
     async def dial(addresses, mark):
         attempts.append(mark)
+        if delay_ipv6 and addresses[0][0] == socket.AF_INET6:
+            await asyncio.sleep(.2)
         return await real_dial(addresses, mark)
 
     async def resolve(name):
-        assert name in (HOST, "stall.googlevideo.com", "other.googlevideo.com")
-        return [(socket.AF_INET, (IP4 if name == HOST else SILENT, 443)),
+        assert name in (HOST, RETRY, "stall.googlevideo.com", "other.googlevideo.com")
+        return [(socket.AF_INET, (IP4 if name in (HOST, RETRY) else SILENT, 443)),
                 (socket.AF_INET6, (IP6, 443, 0, 0))]
 
     race.resolve, race.dial = resolve, dial
@@ -157,14 +186,28 @@ async def exercise(scope):
         assert await asyncio.wait_for(p.wait(), 6) == 0, (addr, name)
         assert counter() - before == redirects, (addr, name, before, counter())
         assert sorted(attempts[old:]) == sorted(list(race.MARKS.values()) * count), (name, attempts)
-        if name not in ("plaintext", "udp"):
+        if name == "idle":
+            assert Path("requests").read_bytes()[requests:] == b"12"
+        elif name not in ("plaintext", "udp"):
             assert Path("requests").stat().st_size == requests + 1
         print(f"PASS {name} IPv{ipaddress.ip_address(addr).version}: redirect={redirects} paths={3*count}",
               flush=True)
 
-    await check(IP4, HOST, 1, 1)
-    await check(IP6, HOST, 1, 1)
+    await check(IP4, HOST, 1, 2)
+    await check(IP6, HOST, 1, 2)
     await check(SILENT, "stall.googlevideo.com", 1, 2)
+    race.HISTORY.timeout("stall.googlevideo.com", SILENT, race.time.monotonic())
+    await check(SILENT, "stall.googlevideo.com", 1, 2)
+    race.FIRST_REPLY_FLAG.touch()
+    race.REUSE_FLAG.touch()
+    delay_ipv6 = True
+    await check(IP4, "idle", 1, 2)
+    assert (RETRY, IP4) in race.HISTORY.failures
+    delay_ipv6 = False
+    await check(IP4, RETRY, 1, 2)
+    print("PASS silent reuse on IPv4 followed by client retry over IPv6", flush=True)
+    race.FIRST_REPLY_FLAG.unlink()
+    race.REUSE_FLAG.unlink()
     await check(IP4, "ordinary.example", 1, 0)
     await check(IP4, "other.googlevideo.com", 1, 0)
     await check(ECHO, "plaintext", 1, 0)
@@ -176,7 +219,7 @@ async def exercise(scope):
     await check(IP4, HOST, 1, 0)
     race.TRANSPARENT_OFF.unlink()
     assert fw.sync(current)[0] == current
-    await check(IP4, HOST, 1, 1)
+    await check(IP4, HOST, 1, 2)
     (fw.ROOT / ".race-paused").touch()
     assert fw.sync(current)[0] == ()
     assert not fw.owned()
@@ -185,7 +228,7 @@ async def exercise(scope):
     await asyncio.sleep(1.75)
     fw.renew()
     await asyncio.sleep(1.75)
-    await check(IP4, HOST, 1, 1)
+    await check(IP4, HOST, 1, 2)
     await asyncio.sleep(1.75)
     await check(IP4, HOST, 0, 0)
     fw.cleanup()
@@ -215,7 +258,6 @@ def isolated():
         stack.callback(peer.wait, 4)
         stack.callback(peer.terminate)
         dest = str(peer.pid)
-        import time
         for _ in range(100):
             if not os.path.samefile("/proc/self/ns/net", f"/proc/{dest}/ns/net"):
                 break

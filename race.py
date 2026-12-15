@@ -2,6 +2,7 @@
 """Loopback-only TLS connection racing for googlevideo.com. No TLS termination."""
 
 import asyncio
+from collections import OrderedDict
 import ipaddress
 import logging
 import os
@@ -24,10 +25,17 @@ ORIGINAL_LAYOUT = {
     socket.AF_INET: (socket.IPPROTO_IP, 4, 16),
     socket.AF_INET6: (socket.IPPROTO_IPV6, 8, 28),
 }
-FAMILY_DELAY = 0.250
+BACKUP_DELAY = 0.250
+RECOVERY_WINDOW = 0.075
 HANDSHAKE_TIMEOUT = 10
 FIRST_REPLY_TIMEOUT = 0.9
 FIRST_REPLY_FLAG = "/opt/zapret2/.race-first-reply"
+REUSE_FLAG = "/opt/zapret2/.race-reuse"
+FAILURE_TTL = 60.0
+RETRY_GRACE = 3.0
+HISTORY_LIMIT = 512
+QUIET_INTERVAL = 0.5
+MEDIA_BYTES = 32768
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*googlevideo\.com")
 
 
@@ -121,25 +129,43 @@ async def first_success(tasks, message, fallback=None):
     raise OSError(message)
 
 
-async def compete(hello, connect, paths=MARKS, fallback=None):
-    """Select the first complete ServerHello. Close losers even on a tie or cancellation."""
+async def compete(hello, connect, paths=MARKS, preferred=()):
+    """Race every ClientHello now. Give healthy paths a short head start at selection only."""
     writers = []
+    pending = set(preferred)
+    released = asyncio.Event()
 
     async def attempt(name):
-        reader, writer = await connect(name)
-        writers.append(writer)
+        writer = None
         try:
+            reader, writer = await connect(name)
+            writers.append(writer)
             writer.write(hello)
             await writer.drain()
-            return name, reader, writer, await read_hello(reader, 2)
+            response = await read_hello(reader, 2)
+            if pending and name not in pending:
+                # This IP recently stalled after TLS. Keep its valid hello as
+                # insurance, without delaying any TCP connects or TLS writes.
+                try:
+                    await asyncio.wait_for(released.wait(), RECOVERY_WINDOW)
+                except asyncio.TimeoutError:
+                    pass
+                if reader.at_eof() or writer.is_closing():
+                    raise EOFError
+            return name, reader, writer, response
         except BaseException:
-            writer.close()
+            if writer is not None:
+                writer.close()
+            if name in pending:
+                pending.remove(name)
+                if not pending:
+                    released.set()
             raise
 
     tasks = [asyncio.create_task(attempt(name)) for name in paths]
     winner = None
     try:
-        winner = await first_success(tasks, "no valid ServerHello", fallback)
+        winner = await first_success(tasks, "no valid ServerHello")
     finally:
         for task in tasks:
             task.cancel()
@@ -211,14 +237,58 @@ async def dial(addresses, mark):
     raise OSError("TCP connect failed")
 
 
-def address_groups(addresses, racing):
-    """Respect resolver order. Single mode keeps its original serial dial."""
-    if not racing:
-        return [addresses]
-    family = addresses[0][0]
-    primary = [a for a in addresses if a[0] == family]
-    alternate = [a for a in addresses if a[0] != family]
-    return [primary, alternate] if alternate else [primary]
+class VideoHistory:
+    """Short-lived hints about observed silence, never a DNS or URL cache."""
+    def __init__(self):
+        self.failures = OrderedDict()
+        self.retries = OrderedDict()
+
+    @staticmethod
+    def remember(table, key, now):
+        table[key] = now
+        table.move_to_end(key)
+        if len(table) > HISTORY_LIMIT:
+            table.popitem(last=False)
+
+    def timeout(self, host, ip, now, *, reset=True):
+        """Give a player's immediate retry a grace period on this hostname only."""
+        self.remember(self.failures, (host, ip), now)
+        if not reset or now - self.retries.get(host, -float("inf")) < RETRY_GRACE:
+            return False
+        self.remember(self.retries, host, now)
+        return True
+
+    def received(self, host, ip, started):
+        key = (host, ip)
+        if self.failures.get(key, float("inf")) <= started:
+            self.failures.pop(key, None)
+
+    def groups(self, host, addresses, now):
+        # Only reorder addresses returned in *this* lookup of the same host.
+        # Do not let a dead IPv6 address delay a working IPv4 one, or vice versa.
+        for table, ttl in ((self.failures, FAILURE_TTL), (self.retries, RETRY_GRACE)):
+            while table and now - next(iter(table.values())) >= ttl:
+                table.popitem(last=False)
+        fresh, suspect = [], []
+        for entry in addresses:
+            (suspect if (host, entry[1][0]) in self.failures else fresh).append(entry)
+        if suspect and len(fresh) == 1:
+            return [fresh, suspect], True
+        candidates = fresh + suspect
+        if len(candidates) < 2:
+            return [candidates], False
+        first = candidates[0][0]
+        # Prefer diversity across families, then distinct IPs of one family.
+        # Keep recent failures behind all other addresses, including siblings.
+        if any(a[0] != first for a in (fresh or candidates)):
+            primary = [a for a in candidates if a[0] == first]
+            alternate = [a for a in candidates if a[0] != first]
+        else:
+            primary, alternate = candidates[::2], candidates[1::2]
+        return [primary, alternate], False
+
+
+HISTORY = VideoHistory()
 
 
 def supports_original_dst(sock):
@@ -288,6 +358,7 @@ async def transparent_open(reader, writer, racing, progress):
                 addresses = []
             # SNI alone must not cause fan-out or change an arbitrary destination.
             if original in addresses:
+                progress["host"] = host
                 addresses.remove(original)
                 addresses.insert(0, original)
                 return await choose(reader, writer, True, progress, started, addresses, hello)
@@ -305,6 +376,7 @@ async def transparent_open(reader, writer, racing, progress):
 
 async def negotiate(reader, writer, racing, progress):
     host = await socks_request(reader, writer)
+    progress["host"] = host
     started = time.monotonic()
     progress["phase"] = "dns"
     try:
@@ -324,7 +396,8 @@ async def choose(reader, writer, racing, progress, started, addresses, hello=Non
     try:
         resolved = time.monotonic()
         modes = MARKS if racing else {"single": 0}
-        groups = address_groups(addresses, racing)
+        groups, recovery = (HISTORY.groups(progress["host"], addresses, resolved)
+                            if racing else ([addresses], False))
         fallback = asyncio.Event() if len(groups) > 1 else None
         loop = asyncio.get_running_loop()
 
@@ -339,7 +412,11 @@ async def choose(reader, writer, racing, progress, started, addresses, hello=Non
             for name, mark in modes.items():
                 sockets[name, index] = asyncio.create_task(open_path(index, mark))
         if fallback is not None:
-            timer = loop.call_later(FAMILY_DELAY, fallback.set)
+            if transparent:
+                fallback.set()
+            else:
+                # SOCKS needs a TCP result before it can request ClientHello.
+                timer = loop.call_later(BACKUP_DELAY, fallback.set)
         # A SOCKS client may wait for CONNECT success before sending ClientHello.
         first = await first_success(sockets.values(), "all connections failed", fallback)
         tcp_ready = time.monotonic()
@@ -357,11 +434,10 @@ async def choose(reader, writer, racing, progress, started, addresses, hello=Non
             return await sockets[key]
 
         if racing:
-            # A successful TCP handshake is not evidence that TLS will work.
-            # Do not open alternate sockets while the client is idle.
-            if fallback is not None and not fallback.is_set():
-                timer = loop.call_later(FAMILY_DELAY, fallback.set)
-            (name, index), upstream, selected, response = await compete(hello, connect, sockets, fallback)
+            if fallback is not None:
+                fallback.set()
+            preferred = [(name, 0) for name in modes] if recovery else ()
+            (name, index), upstream, selected, response = await compete(hello, connect, sockets, preferred)
             if index:
                 progress["fallback"] = "won"
         else:
@@ -374,12 +450,15 @@ async def choose(reader, writer, racing, progress, started, addresses, hello=Non
         answered = time.monotonic()
         progress["phase"] = "handoff"
         family = ipaddress.ip_address(selected.get_extra_info("sockname")[0]).version
+        progress["ip"] = selected.get_extra_info("peername")[0]
         logging.info(
-            "path=%s dns_ms=%d tcp_ms=%d client_ms=%d tls_ms=%d hello_ms=%d ip=%d fallback=%s ingress=%s",
+            "path=%s dns_ms=%d tcp_ms=%d client_ms=%d tls_ms=%d hello_ms=%d ip=%d fallback=%s ingress=%s "
+            "selection=%s",
             name, (resolved - progress.get("dns_start", started)) * 1000, (tcp_ready - resolved) * 1000,
             (sent - tcp_ready + progress.get("sniff_time", 0)) * 1000,
             (answered - sent) * 1000, (answered - started) * 1000,
             family, progress["fallback"], "transparent" if transparent else "socks",
+            "recovery" if recovery else "parallel" if fallback is not None else "single_ip",
         )
         writer.write(response)
         return upstream, selected
@@ -407,43 +486,81 @@ async def choose(reader, writer, racing, progress, started, addresses, hello=Non
 
 
 class FirstReply:
-    """Optional one-shot limit on silence after the first substantial client write.
+    """Observe initial silence. Only a configured abort callback may close a connection.
 
-    TLS is opaque. Never arm on a later request or on an idle socket. A shared
-    cooldown lets immediate retries proceed without another forced disconnect.
+    TLS is opaque. Never arm just because a socket is idle. A reused stream
+    must first carry substantial data and then go quiet in both directions.
     """
-    retry_after = 0.0
-
-    def __init__(self, local, abort):
+    def __init__(self, local, abort, host, ip, reuse=False, enabled=None):
         self.local = local
         self.abort = abort
+        self.host = host
+        self.ip = ip
+        self.reuse = reuse
+        self.enabled = enabled
         self.loop = asyncio.get_running_loop()
         self.start = self.loop.time()
+        self.last_io = self.start
+        self.initial = True
+        self.burst = None
         self.timer = None
         self.sent = 0
+        self.received = 0
         self.done = False
 
     def observe(self, down, size):
         if self.done:
             return
-        if not size or self.loop.time() - self.start > 3:
+        if not size:
             self.stop()
-        elif down:
-            # The first server flight can include a fragmented certificate.
-            if self.sent:
-                self.stop()
+            return
+        now = self.loop.time()
+        gap = now - self.last_io
+        self.last_io = now
+        if down:
+            if self.received < MEDIA_BYTES:
+                self.received += size
+                if self.received >= MEDIA_BYTES:
+                    HISTORY.received(self.host, self.ip, self.start)
+            if self.sent or (self.received >= MEDIA_BYTES and (self.initial or not self.reuse)):
+                self.finish_attempt()
+            return
+        if self.initial:
+            if now - self.start > 3:
+                self.finish_attempt()
+                return
         else:
-            self.sent += size
-            if self.sent >= 1024 and self.timer is None:
-                self.timer = self.loop.call_later(FIRST_REPLY_TIMEOUT, self.expire)
+            if not self.reuse or self.timer is not None or self.received < MEDIA_BYTES:
+                return
+            if gap >= QUIET_INTERVAL:
+                self.burst = now
+                self.sent = 0
+            # Do not accumulate small control frames over the lifetime of a video.
+            if self.burst is None or now - self.burst > 0.25:
+                return
+        self.sent += size
+        if self.sent >= 1024 and self.timer is None:
+            self.timer = self.loop.call_later(FIRST_REPLY_TIMEOUT, self.expire)
+
+    def finish_attempt(self):
+        self.cancel_timer()
+        self.initial = False
+        self.sent = 0
+        self.burst = None
+        # A small first reply may precede the download. Keep observing until
+        # we know a previously silent endpoint has actually delivered data.
+        self.done = not self.reuse and self.received >= MEDIA_BYTES
 
     def expire(self):
-        self.stop()
-        now = self.loop.time()
-        if now < FirstReply.retry_after:
+        if self.done:
             return
-        FirstReply.retry_after = now + 3
-        logging.warning("first_reply_timeout wait_ms=%d", FIRST_REPLY_TIMEOUT * 1000)
+        self.stop()
+        if self.enabled and not self.enabled(self.initial):
+            return
+        if not HISTORY.timeout(self.host, self.ip, self.loop.time(), reset=self.abort is not None):
+            return
+        logging.warning("%s wait_ms=%d ip=%s", "first_reply_timeout" if self.initial else "reuse_timeout",
+                        FIRST_REPLY_TIMEOUT * 1000, ipaddress.ip_address(self.ip).version)
         # Tell the local Xray client this was a failure. Normal EOF leaves
         # Xray waiting for the other half of the stream. Never reset the CDN.
         sock = self.local.get_extra_info("socket")
@@ -454,11 +571,14 @@ class FirstReply:
                 pass  # Still close both streams if linger is unavailable.
         self.abort()
 
-    def stop(self):
-        self.done = True
+    def cancel_timer(self):
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
+
+    def stop(self):
+        self.done = True
+        self.cancel_timer()
 
 
 async def pump(reader, writer, last_io, guard=None, down=False):
@@ -486,6 +606,11 @@ def race_enabled():
     return os.path.isfile("/run/zapret2-race.ready") and not os.path.exists("/opt/zapret2/.race-paused")
 
 
+def reply_limit_enabled(initial):
+    return (race_enabled() and os.path.isfile(FIRST_REPLY_FLAG)
+            and (initial or os.path.isfile(REUSE_FLAG)))
+
+
 async def handle(reader, writer, transparent=False):
     output = None
     guard = None
@@ -496,8 +621,11 @@ async def handle(reader, writer, transparent=False):
         racing = race_enabled()
         setup = transparent_open if transparent else negotiate
         upstream, output = await asyncio.wait_for(setup(reader, writer, racing, progress), HANDSHAKE_TIMEOUT)
-        if racing and progress["phase"] != "passthrough" and os.path.isfile(FIRST_REPLY_FLAG):
-            guard = FirstReply(writer, asyncio.current_task().cancel)
+        if racing and progress["phase"] != "passthrough":
+            reset = os.path.isfile(FIRST_REPLY_FLAG)
+            guard = FirstReply(writer, asyncio.current_task().cancel if reset else None,
+                               progress["host"], progress["ip"], reset and os.path.isfile(REUSE_FLAG),
+                               reply_limit_enabled if reset else lambda _: race_enabled())
         last_io = [time.monotonic()]
         pumps = [asyncio.create_task(pump(reader, output, last_io, guard)),
                  asyncio.create_task(pump(upstream, writer, last_io, guard, down=True))]
