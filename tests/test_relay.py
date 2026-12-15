@@ -38,8 +38,9 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             cls.client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             cls.client.load_verify_locations(cafile=cert)
 
-    async def exchange(self, enabled):
+    async def exchange(self, enabled, stalled_ipv4=False):
         marks, requests = [], []
+        stalled = []
         finished = asyncio.Queue()
         connect = race.dial
         use_marks = False
@@ -64,6 +65,15 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 finished.put_nowait(None)
 
+        async def silent(reader, writer):
+            try:
+                # TCP succeeds and the complete ClientHello arrives, but there is no reply.
+                stalled.append(await race.read_hello(reader, 1))
+                self.assertEqual(await reader.read(), b"")
+            finally:
+                writer.close()
+                finished.put_nowait(None)
+
         async def dial(addresses, mark):
             marks.append(mark)
             reader, writer = await connect(addresses, mark if use_marks else 0)
@@ -72,12 +82,24 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK), mark)
             return reader, writer
 
+        host = "::1" if stalled_ipv4 else "127.0.0.1"
+        if stalled_ipv4:
+            try:
+                with socket.socket(socket.AF_INET6) as sock:
+                    sock.bind((host, 0))
+            except OSError:
+                self.skipTest("IPv6 loopback unavailable")
         async with (
             asyncio.timeout(5),
-            await asyncio.start_server(serve, "127.0.0.1", 0) as origin,
+            await asyncio.start_server(serve, host, 0) as origin,
             await asyncio.start_server(race.handle, "127.0.0.1", 0) as proxy,
         ):
-            target = [(socket.AF_INET, origin.sockets[0].getsockname())]
+            target = [(origin.sockets[0].family, origin.sockets[0].getsockname())]
+            if stalled_ipv4:
+                blackhole = await asyncio.start_server(silent, "127.0.0.1", 0)
+                self.addAsyncCleanup(blackhole.wait_closed)
+                self.addCleanup(blackhole.close)
+                target.insert(0, (socket.AF_INET, blackhole.sockets[0].getsockname()))
             with (
                 patch.object(race, "resolve", return_value=target) as resolve,
                 patch.object(race, "dial", dial),
@@ -99,7 +121,11 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 for _ in marks:
                     await finished.get()
                 resolve.assert_awaited_once_with(HOST)
-        self.assertCountEqual(marks, race.MARKS.values() if enabled else [0])
+        expected = list(race.MARKS.values()) if enabled else [0]
+        self.assertCountEqual(marks, expected * (2 if stalled_ipv4 else 1))
+        if stalled_ipv4:
+            self.assertEqual(len(stalled), 3)
+            self.assertEqual(len(set(stalled)), 1)
         self.assertEqual(requests, [REQUEST])
 
     async def test_racing(self):
@@ -107,6 +133,9 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single(self):
         await self.exchange(False)
+
+    async def test_tls_on_ipv6_when_ipv4_accepts_tcp_but_never_answers(self):
+        await self.exchange(True, stalled_ipv4=True)
 
 
 if __name__ == "__main__":

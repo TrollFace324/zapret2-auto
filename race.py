@@ -7,12 +7,17 @@ import logging
 import os
 import re
 import socket
+import struct
 import time
 
 
 # The matching nfqws2 profiles precede circular in install.sh.
 MARKS = {"direct": 0x005A3201, "split": 0x005A3202, "fake": 0x005A3203}
 PORT = 19083
+FAMILY_DELAY = 0.250
+HANDSHAKE_TIMEOUT = 10
+FIRST_REPLY_TIMEOUT = 0.9
+FIRST_REPLY_FLAG = "/opt/zapret2/.race-first-reply"
 DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*googlevideo\.com")
 
 
@@ -67,7 +72,20 @@ async def read_hello(reader, kind):
     raise ValueError("too many TLS fragments")
 
 
-async def compete(hello, connect):
+async def first_success(tasks, message, fallback=None):
+    """Release the other family early when all three initial paths fail."""
+    failures = 0
+    for done in asyncio.as_completed(tasks):
+        try:
+            return await done
+        except (OSError, EOFError, ValueError):
+            failures += 1
+            if fallback is not None and failures == len(MARKS):
+                fallback.set()
+    raise OSError(message)
+
+
+async def compete(hello, connect, paths=MARKS, fallback=None):
     """Select the first complete ServerHello. Close losers even on a tie or cancellation."""
     writers = []
 
@@ -82,17 +100,10 @@ async def compete(hello, connect):
             writer.close()
             raise
 
-    tasks = [asyncio.create_task(attempt(name)) for name in MARKS]
+    tasks = [asyncio.create_task(attempt(name)) for name in paths]
     winner = None
     try:
-        for done in asyncio.as_completed(tasks):
-            try:
-                winner = await done
-                break
-            except (OSError, EOFError, ValueError):
-                continue
-        if winner is None:
-            raise OSError("no valid ServerHello")
+        winner = await first_success(tasks, "no valid ServerHello", fallback)
     finally:
         for task in tasks:
             task.cancel()
@@ -164,37 +175,67 @@ async def dial(addresses, mark):
     raise OSError("TCP connect failed")
 
 
-async def negotiate(reader, writer, racing):
+def address_groups(addresses, racing):
+    """Respect resolver order. Single mode keeps its original serial dial."""
+    if not racing:
+        return [addresses]
+    family = addresses[0][0]
+    primary = [a for a in addresses if a[0] == family]
+    alternate = [a for a in addresses if a[0] != family]
+    return [primary, alternate] if alternate else [primary]
+
+
+async def negotiate(reader, writer, racing, progress):
     host = await socks_request(reader, writer)
     started = time.monotonic()
     sockets = {}
     selected = None
     connected = False
+    timer = None
     try:
+        progress["phase"] = "dns"
         addresses = await resolve(host)
         resolved = time.monotonic()
         modes = MARKS if racing else {"single": 0}
-        sockets = {name: asyncio.create_task(dial(addresses, mark)) for name, mark in modes.items()}
+        groups = address_groups(addresses, racing)
+        fallback = asyncio.Event() if len(groups) > 1 else None
+        loop = asyncio.get_running_loop()
+
+        async def open_path(index, mark):
+            if index:
+                await fallback.wait()
+                progress["fallback"] = "started"
+            return await dial(groups[index], mark)
+
+        progress["phase"] = "tcp"
+        for index in range(len(groups)):
+            for name, mark in modes.items():
+                sockets[name, index] = asyncio.create_task(open_path(index, mark))
+        if fallback is not None:
+            timer = loop.call_later(FAMILY_DELAY, fallback.set)
         # A SOCKS client may wait for CONNECT success before sending ClientHello.
-        for done in asyncio.as_completed(sockets.values()):
-            try:
-                first = await done
-                break
-            except OSError:
-                continue
-        else:
-            raise OSError("all connections failed")
+        first = await first_success(sockets.values(), "all connections failed", fallback)
         tcp_ready = time.monotonic()
+        if timer is not None:
+            timer.cancel()
         writer.write(reply(0, first[1].get_extra_info("sockname")))
         connected = True
+        progress["phase"] = "client_hello"
         hello = await read_hello(reader, 1)
         sent = time.monotonic()
+        progress["phase"] = "server_hello"
 
-        async def connect(name):
-            return await sockets[name]
+        async def connect(key):
+            return await sockets[key]
 
         if racing:
-            name, upstream, selected, response = await compete(hello, connect)
+            # A successful TCP handshake is not evidence that TLS will work.
+            # Do not open alternate sockets while the client is idle.
+            if fallback is not None and not fallback.is_set():
+                timer = loop.call_later(FAMILY_DELAY, fallback.set)
+            (name, index), upstream, selected, response = await compete(hello, connect, sockets, fallback)
+            if index:
+                progress["fallback"] = "won"
         else:
             name = "single"
             upstream, out = first
@@ -203,10 +244,13 @@ async def negotiate(reader, writer, racing):
             response = await read_hello(upstream, 2)
             selected = out
         answered = time.monotonic()
+        progress["phase"] = "handoff"
+        family = ipaddress.ip_address(selected.get_extra_info("sockname")[0]).version
         logging.info(
-            "path=%s dns_ms=%d tcp_ms=%d client_ms=%d tls_ms=%d hello_ms=%d",
+            "path=%s dns_ms=%d tcp_ms=%d client_ms=%d tls_ms=%d hello_ms=%d ip=%d fallback=%s",
             name, (resolved - started) * 1000, (tcp_ready - resolved) * 1000,
             (sent - tcp_ready) * 1000, (answered - sent) * 1000, (answered - started) * 1000,
+            family, progress["fallback"],
         )
         writer.write(response)
         return upstream, selected
@@ -216,6 +260,8 @@ async def negotiate(reader, writer, racing):
         raise
     finally:
         # CONNECT, a stalled client, or the whole race can be cancelled at any point.
+        if timer is not None:
+            timer.cancel()
         for task in sockets.values():
             task.cancel()
         try:
@@ -231,7 +277,62 @@ async def negotiate(reader, writer, racing):
                         out.close()
 
 
-async def pump(reader, writer, last_io):
+class FirstReply:
+    """Optional one-shot limit on silence after the first substantial client write.
+
+    TLS is opaque. Never arm on a later request or on an idle socket. A shared
+    cooldown lets immediate retries proceed without another forced disconnect.
+    """
+    retry_after = 0.0
+
+    def __init__(self, local, abort):
+        self.local = local
+        self.abort = abort
+        self.loop = asyncio.get_running_loop()
+        self.start = self.loop.time()
+        self.timer = None
+        self.sent = 0
+        self.done = False
+
+    def observe(self, down, size):
+        if self.done:
+            return
+        if not size or self.loop.time() - self.start > 3:
+            self.stop()
+        elif down:
+            # The first server flight can include a fragmented certificate.
+            if self.sent:
+                self.stop()
+        else:
+            self.sent += size
+            if self.sent >= 1024 and self.timer is None:
+                self.timer = self.loop.call_later(FIRST_REPLY_TIMEOUT, self.expire)
+
+    def expire(self):
+        self.stop()
+        now = self.loop.time()
+        if now < FirstReply.retry_after:
+            return
+        FirstReply.retry_after = now + 3
+        logging.warning("first_reply_timeout wait_ms=%d", FIRST_REPLY_TIMEOUT * 1000)
+        # Tell the local SOCKS client this was a failure. Normal EOF leaves
+        # Xray waiting for the other half of the stream. Never reset the CDN.
+        sock = self.local.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            except OSError:
+                pass  # Still close both streams if linger is unavailable.
+        self.abort()
+
+    def stop(self):
+        self.done = True
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+
+async def pump(reader, writer, last_io, guard=None, down=False):
     while True:
         try:
             data = await asyncio.wait_for(reader.read(65536), 300)
@@ -240,6 +341,10 @@ async def pump(reader, writer, last_io):
             if time.monotonic() - last_io[0] < 300:
                 continue
             raise
+        if guard is not None:
+            guard.observe(down, len(data))
+            if guard.done:
+                guard = None
         if not data:
             writer.write_eof()
             return
@@ -254,17 +359,29 @@ def race_enabled():
 
 async def handle(reader, writer):
     output = None
+    guard = None
     pumps = []
+    started = time.monotonic()
+    progress = {"phase": "socks", "fallback": "off"}
     try:
-        upstream, output = await asyncio.wait_for(negotiate(reader, writer, race_enabled()), 10)
+        racing = race_enabled()
+        upstream, output = await asyncio.wait_for(negotiate(reader, writer, racing, progress), HANDSHAKE_TIMEOUT)
+        if racing and os.path.isfile(FIRST_REPLY_FLAG):
+            guard = FirstReply(writer, asyncio.current_task().cancel)
         last_io = [time.monotonic()]
-        pumps = [asyncio.create_task(pump(reader, output, last_io)),
-                 asyncio.create_task(pump(upstream, writer, last_io))]
+        pumps = [asyncio.create_task(pump(reader, output, last_io, guard)),
+                 asyncio.create_task(pump(upstream, writer, last_io, guard, down=True))]
         await asyncio.gather(*pumps)
     except (OSError, EOFError, ValueError, asyncio.TimeoutError) as error:
         if output is None:
-            logging.warning("handshake failed: %s", type(error).__name__)
+            logging.warning(
+                "handshake failed: %s phase=%s elapsed_ms=%d fallback=%s",
+                type(error).__name__, progress["phase"], (time.monotonic()-started)*1000,
+                progress["fallback"],
+            )
     finally:
+        if guard is not None:
+            guard.stop()
         for task in pumps:
             task.cancel()
         if output is not None:
