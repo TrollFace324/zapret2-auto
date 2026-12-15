@@ -139,10 +139,92 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabling_at_runtime_does_not_reset_an_old_socket(self):
         g = self.extended()
-        g.enabled = lambda initial: initial
+        g.enabled = lambda initial, late: initial
         g.last_io -= 2
         g.observe(False, 4500)
         g.expire()
+        self.abort.assert_not_called()
+        self.assertFalse(race.HISTORY.failures)
+
+    def preconnected(self, pause=5.457, response=948):
+        guard = race.FirstReply(self.local, self.abort, HOST, IP, reuse=True, preconnect=True)
+        self.addCleanup(guard.stop)
+        guard.observe(False, 64)
+        if response:
+            guard.observe(True, response)
+        guard.start -= pause
+        guard.last_io -= pause
+        return guard
+
+    async def test_preconnect_timer_starts_on_upload_and_never_just_for_idle(self):
+        g = self.preconnected()
+        self.assertIsNone(g.timer)
+        g.observe(False, 600)
+        self.assertIsNone(g.timer)
+        g.observe(False, 490)
+        self.assertAlmostEqual(g.timer.when() - g.late_start, race.PRECONNECT_TIMEOUT, places=2)
+        with self.assertLogs(level="WARNING") as logs:
+            g.expire()
+        self.abort.assert_called_once_with()
+        self.assertIn("preconnect_timeout wait_ms=2000", logs.output[-1])
+        self.assertNotIn(HOST, logs.output[-1])
+        self.assertIn((HOST, IP), race.HISTORY.failures)
+
+    async def test_preconnect_no_extra_bytes_after_hello(self):
+        g = self.preconnected(response=0)
+        g.observe(False, 2048)
+        self.assertIsNotNone(g.late_start)
+        self.assertIsNotNone(g.timer)
+
+    async def test_preconnect_small_reply_cancels_and_does_not_arm_twice(self):
+        g = self.preconnected(pause=17.986, response=6395)
+        g.observe(False, 1400)
+        timer = g.timer
+        with self.assertLogs(level="INFO") as logs:
+            g.observe(True, 1)
+        self.assertTrue(timer.cancelled())
+        self.assertIn("preconnect_reply", logs.output[-1])
+        self.assertNotIn(HOST, logs.output[-1])
+        g.last_io -= 8
+        g.observe(False, 3800)
+        self.assertIsNone(g.timer)
+        g.observe(True, race.MEDIA_BYTES)
+        g.last_io -= 6
+        g.observe(False, 1400)
+        self.assertIsNotNone(g.timer)
+        self.assertIsNone(g.late_start)
+        self.abort.assert_not_called()
+
+    async def test_preconnect_ignores_control_frames_and_no_quiet_interval(self):
+        g = self.preconnected(pause=1)
+        g.observe(False, 400)
+        g.last_io -= 6
+        g.observe(False, 512)
+        g.burst -= 1
+        g.observe(False, 800)
+        self.assertIsNone(g.timer)
+        g.last_io -= 6
+        g.observe(False, 2000)
+        self.assertIsNone(g.timer)
+
+    async def test_preconnect_excludes_prior_complete_request_with_small_reply(self):
+        g = race.FirstReply(self.local, self.abort, HOST, IP, reuse=True, preconnect=True)
+        self.addCleanup(g.stop)
+        g.observe(False, 2048)
+        g.observe(True, 5000)
+        g.last_io -= 5
+        g.observe(False, 2048)
+        self.assertIsNone(g.timer)
+
+    async def test_preconnect_can_be_deactivated_before_deadline(self):
+        g = self.preconnected()
+        g.enabled = race.reply_limit_enabled
+        g.observe(False, 5000)
+        self.assertIsNotNone(g.timer)
+        with (patch.object(race, "race_enabled", return_value=True),
+              patch.object(race.os.path, "isfile", side_effect=lambda f: f != race.PRECONNECT_FLAG)):
+            self.assertTrue(race.reply_limit_enabled(False))
+            g.expire()
         self.abort.assert_not_called()
         self.assertFalse(race.HISTORY.failures)
 
@@ -152,7 +234,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
             self.guard.expire()
         self.abort.assert_called_once_with()
 
-    async def relay(self, enabled, racing, reply, reuse=False):
+    async def relay(self, enabled, racing, reply, reuse=False, preconnect=False, late=False):
         peer = asyncio.get_running_loop().create_future()
 
         def accept(reader, writer):
@@ -180,17 +262,20 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(race, "race_enabled", return_value=racing),
                 patch.object(race, "negotiate", negotiate),
                 patch.object(race.os.path, "isfile", side_effect=lambda path:
-                             reuse if path == race.REUSE_FLAG else enabled),
+                             {race.REUSE_FLAG: reuse, race.PRECONNECT_FLAG: preconnect}.get(path, enabled)),
                 patch.object(race, "FIRST_REPLY_TIMEOUT", 0.08),
+                patch.object(race, "PRECONNECT_IDLE", 0.03),
+                patch.object(race, "PRECONNECT_TIMEOUT", 0.09),
                 patch.object(race, "QUIET_INTERVAL", 0.03),
             ):
                 client, sender = await asyncio.open_connection(*proxy.sockets[0].getsockname())
                 peers.push_async_callback(close_local, sender)
                 payload = b"x"*2048
-                sender.write(payload)
-                self.assertEqual(await bounded(reader.readexactly(len(payload))), payload)
+                first = b"a"*64 if late else payload
+                sender.write(first)
+                self.assertEqual(await bounded(reader.readexactly(len(first))), first)
                 if reuse:
-                    data = b"v" * race.MEDIA_BYTES
+                    data = b"v" * (948 if late else race.MEDIA_BYTES)
                     writer.write(data)
                     self.assertEqual(await bounded(client.readexactly(len(data))), data)
                     await asyncio.sleep(.06)
@@ -199,7 +284,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
                 if reply:
                     writer.write(b"y")
                     self.assertEqual(await bounded(client.readexactly(1)), b"y")
-                if enabled and racing and not reply:
+                if enabled and racing and not reply and (not late or preconnect):
                     with self.assertRaises(ConnectionResetError):
                         await bounded(client.read())
                     self.assertEqual(await bounded(reader.read()), b"")
@@ -226,6 +311,17 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_reuse_normal_response_keeps_tunnel_open(self):
         await self.relay(enabled=True, racing=True, reply=True, reuse=True)
+
+    async def test_preconnect_silent_late_first_upload_closes(self):
+        with self.assertLogs(level="WARNING") as logs:
+            await self.relay(True, True, False, reuse=True, preconnect=True, late=True)
+        self.assertIn("preconnect_timeout wait_ms=90", logs.output[-1])
+
+    async def test_preconnect_first_byte_preserves_the_tunnel(self):
+        await self.relay(True, True, True, reuse=True, preconnect=True, late=True)
+
+    async def test_extended_without_preconnect_still_leaves_late_first_upload_alone(self):
+        await self.relay(True, True, False, reuse=True, late=True)
 
     async def test_passive_mode_learns_without_closing_connection(self):
         await self.relay(enabled=False, racing=True, reply=False)

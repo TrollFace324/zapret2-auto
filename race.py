@@ -31,6 +31,11 @@ HANDSHAKE_TIMEOUT = 10
 FIRST_REPLY_TIMEOUT = 0.9
 FIRST_REPLY_FLAG = "/opt/zapret2/.race-first-reply"
 REUSE_FLAG = "/opt/zapret2/.race-reuse"
+PRECONNECT_FLAG = "/opt/zapret2/.race-preconnect"
+PRECONNECT_IDLE = 3.0
+PRECONNECT_TIMEOUT = 2.0
+REQUEST_BYTES = 1024
+BURST_WINDOW = 0.25
 FAILURE_TTL = 60.0
 RETRY_GRACE = 3.0
 HISTORY_LIMIT = 512
@@ -488,15 +493,18 @@ async def choose(reader, writer, racing, progress, started, addresses, hello=Non
 class FirstReply:
     """Observe initial silence. Only a configured abort callback may close a connection.
 
-    TLS is opaque. Never arm just because a socket is idle. A reused stream
-    must first carry substantial data and then go quiet in both directions.
+    TLS is opaque. Never arm just because a socket is idle. Distinguish the
+    first substantial upload on a preconnected socket from a reused stream.
     """
-    def __init__(self, local, abort, host, ip, reuse=False, enabled=None):
+    def __init__(self, local, abort, host, ip, reuse=False, enabled=None, *, preconnect=False):
         self.local = local
         self.abort = abort
         self.host = host
         self.ip = ip
         self.reuse = reuse
+        self.preconnect = preconnect and reuse
+        self.early_bytes = 0
+        self.late_start = None
         self.enabled = enabled
         self.loop = asyncio.get_running_loop()
         self.start = self.loop.time()
@@ -521,32 +529,50 @@ class FirstReply:
             if self.received < MEDIA_BYTES:
                 self.received += size
                 if self.received >= MEDIA_BYTES:
+                    self.preconnect = False
                     HISTORY.received(self.host, self.ip, self.start)
+            if self.late_start is not None:
+                logging.info("preconnect_reply wait_ms=%d ip=%s", (now - self.late_start) * 1000,
+                             ipaddress.ip_address(self.ip).version)
             if self.sent or (self.received >= MEDIA_BYTES and (self.initial or not self.reuse)):
                 self.finish_attempt()
             return
+        if self.preconnect:
+            # A TLS ticket can end the initial exchange before the player
+            # requests any data. Allow exactly one late first upload, never
+            # a follow-up to an earlier substantial request or a download.
+            if self.early_bytes < REQUEST_BYTES and gap >= PRECONNECT_IDLE:
+                self.finish_attempt()
+                self.burst = now
+            self.early_bytes += size
         if self.initial:
             if now - self.start > 3:
                 self.finish_attempt()
                 return
         else:
-            if not self.reuse or self.timer is not None or self.received < MEDIA_BYTES:
+            if not self.reuse or self.timer is not None:
                 return
-            if gap >= QUIET_INTERVAL:
+            if self.received >= MEDIA_BYTES and gap >= QUIET_INTERVAL:
                 self.burst = now
                 self.sent = 0
             # Do not accumulate small control frames over the lifetime of a video.
-            if self.burst is None or now - self.burst > 0.25:
+            if self.burst is None or now - self.burst > BURST_WINDOW:
                 return
         self.sent += size
-        if self.sent >= 1024 and self.timer is None:
-            self.timer = self.loop.call_later(FIRST_REPLY_TIMEOUT, self.expire)
+        if self.sent >= REQUEST_BYTES and self.timer is None:
+            timeout = FIRST_REPLY_TIMEOUT
+            if self.preconnect and not self.initial:
+                self.late_start = now
+                timeout = PRECONNECT_TIMEOUT
+            self.preconnect = False
+            self.timer = self.loop.call_later(timeout, self.expire)
 
     def finish_attempt(self):
         self.cancel_timer()
         self.initial = False
         self.sent = 0
         self.burst = None
+        self.late_start = None
         # A small first reply may precede the download. Keep observing until
         # we know a previously silent endpoint has actually delivered data.
         self.done = not self.reuse and self.received >= MEDIA_BYTES
@@ -555,12 +581,15 @@ class FirstReply:
         if self.done:
             return
         self.stop()
-        if self.enabled and not self.enabled(self.initial):
+        late = self.late_start is not None
+        if self.enabled and not self.enabled(self.initial, late):
             return
         if not HISTORY.timeout(self.host, self.ip, self.loop.time(), reset=self.abort is not None):
             return
-        logging.warning("%s wait_ms=%d ip=%s", "first_reply_timeout" if self.initial else "reuse_timeout",
-                        FIRST_REPLY_TIMEOUT * 1000, ipaddress.ip_address(self.ip).version)
+        reason = "first_reply_timeout" if self.initial else "reuse_timeout"
+        logging.warning("%s wait_ms=%d ip=%s", "preconnect_timeout" if late else reason,
+                        (PRECONNECT_TIMEOUT if late else FIRST_REPLY_TIMEOUT) * 1000,
+                        ipaddress.ip_address(self.ip).version)
         # Tell the local Xray client this was a failure. Normal EOF leaves
         # Xray waiting for the other half of the stream. Never reset the CDN.
         sock = self.local.get_extra_info("socket")
@@ -606,9 +635,10 @@ def race_enabled():
     return os.path.isfile("/run/zapret2-race.ready") and not os.path.exists("/opt/zapret2/.race-paused")
 
 
-def reply_limit_enabled(initial):
+def reply_limit_enabled(initial, late=False):
     return (race_enabled() and os.path.isfile(FIRST_REPLY_FLAG)
-            and (initial or os.path.isfile(REUSE_FLAG)))
+            and (initial or os.path.isfile(REUSE_FLAG))
+            and (not late or os.path.isfile(PRECONNECT_FLAG)))
 
 
 async def handle(reader, writer, transparent=False):
@@ -623,9 +653,11 @@ async def handle(reader, writer, transparent=False):
         upstream, output = await asyncio.wait_for(setup(reader, writer, racing, progress), HANDSHAKE_TIMEOUT)
         if racing and progress["phase"] != "passthrough":
             reset = os.path.isfile(FIRST_REPLY_FLAG)
+            reuse = reset and os.path.isfile(REUSE_FLAG)
             guard = FirstReply(writer, asyncio.current_task().cancel if reset else None,
-                               progress["host"], progress["ip"], reset and os.path.isfile(REUSE_FLAG),
-                               reply_limit_enabled if reset else lambda _: race_enabled())
+                               progress["host"], progress["ip"], reuse,
+                               reply_limit_enabled if reset else lambda *_: race_enabled(),
+                               preconnect=reuse and os.path.isfile(PRECONNECT_FLAG))
         last_io = [time.monotonic()]
         pumps = [asyncio.create_task(pump(reader, output, last_io, guard)),
                  asyncio.create_task(pump(upstream, writer, last_io, guard, down=True))]

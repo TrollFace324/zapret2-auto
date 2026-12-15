@@ -33,6 +33,7 @@ SILENT = "93.184.216.36"
 PRIVATE = "10.230.0.2"
 HOST = "r1.googlevideo.com"
 RETRY = "retry.googlevideo.com"
+LATE = "late.googlevideo.com"
 LARGE = b"HTTP/1.1 200 OK\r\nContent-Length: 40960\r\n\r\n" + b"x" * 40960
 
 
@@ -58,6 +59,11 @@ async def origin():
             assert data.startswith(b"GET /clip ")
             with open("requests", "ab") as log:
                 log.write(b"1")
+            if LATE.encode() in data and writer.get_extra_info("sockname")[0] == IP4:
+                # TCP and TLS complete, but the first actual request stalls.
+                with contextlib.suppress(ConnectionError):
+                    await reader.read()
+                return
             if RETRY.encode() in data and writer.get_extra_info("sockname")[0] == IP4:
                 # This endpoint serves a clip but goes silent on the next one.
                 writer.write(LARGE)
@@ -117,8 +123,17 @@ def client(addr, name):
             assert s.makefile("rb").read() == payload
         else:
             ctx = ssl.create_default_context(cafile="cert.pem")
-            host = {"marked": HOST, "idle": RETRY}.get(name, name)
+            host = {"marked": HOST, "idle": RETRY, "preconnected": LATE}.get(name, name)
             with ctx.wrap_socket(s, server_hostname=host) as stream:
+                if name == "preconnected":
+                    time.sleep(race.PRECONNECT_IDLE + .4)
+                    start = time.monotonic()
+                    stream.sendall(b"GET /clip HTTP/1.1\r\nHost: " + host.encode()
+                                   + b"\r\nX-Pad: " + b"a" * 2048 + b"\r\n\r\n")
+                    with contextlib.suppress(ConnectionResetError, ssl.SSLEOFError):
+                        assert not stream.recv(1)
+                    assert 1.8 < time.monotonic() - start < 3.8
+                    return
                 stream.sendall(b"GET /clip HTTP/1.1\r\nHost: " + host.encode() + b"\r\n\r\n")
                 with stream.makefile("rb") as incoming:
                     if name == "idle":
@@ -151,6 +166,7 @@ async def exercise(scope):
     race.TRANSPARENT_OFF = fw.ROOT / ".transparent-off"
     race.FIRST_REPLY_FLAG = fw.ROOT / ".race-first-reply"
     race.REUSE_FLAG = fw.ROOT / ".race-reuse"
+    race.PRECONNECT_FLAG = fw.ROOT / ".race-preconnect"
     race.RUNTIME.mkdir()
     (fw.RUN / "zapret2-race.ready").touch()
     race.race_enabled = lambda: True
@@ -165,8 +181,8 @@ async def exercise(scope):
         return await real_dial(addresses, mark)
 
     async def resolve(name):
-        assert name in (HOST, RETRY, "stall.googlevideo.com", "other.googlevideo.com")
-        return [(socket.AF_INET, (IP4 if name in (HOST, RETRY) else SILENT, 443)),
+        assert name in (HOST, RETRY, LATE, "stall.googlevideo.com", "other.googlevideo.com")
+        return [(socket.AF_INET, (IP4 if name in (HOST, RETRY, LATE) else SILENT, 443)),
                 (socket.AF_INET6, (IP6, 443, 0, 0))]
 
     race.resolve, race.dial = resolve, dial
@@ -183,7 +199,7 @@ async def exercise(scope):
         requests = Path("requests").stat().st_size if Path("requests").exists() else 0
         p = await asyncio.create_subprocess_exec(sys.executable, "-IB", str(HERE), "--client",
                                                  addr, name, scope if scoped else "-")
-        assert await asyncio.wait_for(p.wait(), 6) == 0, (addr, name)
+        assert await asyncio.wait_for(p.wait(), 9 if name == "preconnected" else 6) == 0, (addr, name)
         assert counter() - before == redirects, (addr, name, before, counter())
         assert sorted(attempts[old:]) == sorted(list(race.MARKS.values()) * count), (name, attempts)
         if name == "idle":
@@ -206,6 +222,14 @@ async def exercise(scope):
     delay_ipv6 = False
     await check(IP4, RETRY, 1, 2)
     print("PASS silent reuse on IPv4 followed by client retry over IPv6", flush=True)
+    race.PRECONNECT_FLAG.touch()
+    delay_ipv6 = True
+    await check(IP4, "preconnected", 1, 2)
+    assert (LATE, IP4) in race.HISTORY.failures
+    delay_ipv6 = False
+    await check(IP4, LATE, 1, 2)
+    print("PASS idle TLS preconnection, silent first upload, client retry over IPv6", flush=True)
+    race.PRECONNECT_FLAG.unlink()
     race.FIRST_REPLY_FLAG.unlink()
     race.REUSE_FLAG.unlink()
     await check(IP4, "ordinary.example", 1, 0)
