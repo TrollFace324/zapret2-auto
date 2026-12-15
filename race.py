@@ -5,6 +5,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import struct
@@ -14,6 +15,15 @@ import time
 # The matching nfqws2 profiles precede circular in install.sh.
 MARKS = {"direct": 0x005A3201, "split": 0x005A3202, "fake": 0x005A3203}
 PORT = 19083
+TRANSPARENT_PORT = 19084
+RUNTIME = Path("/run/zapret2-race")
+TRANSPARENT_OFF = "/opt/zapret2/.transparent-off"
+SNI_TIMEOUT = 0.5
+SO_ORIGINAL_DST = 80  # Linux nf_nat, both SOL_IP and SOL_IPV6.
+ORIGINAL_LAYOUT = {
+    socket.AF_INET: (socket.IPPROTO_IP, 4, 16),
+    socket.AF_INET6: (socket.IPPROTO_IPV6, 8, 28),
+}
 FAMILY_DELAY = 0.250
 HANDSHAKE_TIMEOUT = 10
 FIRST_REPLY_TIMEOUT = 0.9
@@ -42,13 +52,36 @@ def validate_hello(body, kind):
     if end != len(body):
         raise ValueError("invalid extensions length")
     pos += 2
+    extensions = pos
     while pos < end:
         pos += 4 + int.from_bytes(body[pos + 2:pos + 4], "big")
     if pos != end:
         raise ValueError("truncated extension")
+    return extensions
 
 
-async def read_hello(reader, kind):
+def video_sni(body, pos):
+    """Only accept one complete, unambiguous host_name from the SNI list."""
+    host = None
+    while pos is not None and pos < len(body):
+        kind, length = struct.unpack_from("!HH", body, pos)
+        pos += 4
+        data = body[pos:pos + length]
+        pos += length
+        if kind != 0:
+            continue
+        if host is not None or len(data) < 6:
+            return None
+        total, name_type, size = struct.unpack_from("!HBH", data)
+        if total != length - 2 or name_type != 0 or size != length - 5:
+            return None
+        host = data[5:].decode("ascii", "replace").lower().removesuffix(".")
+        if len(host) > 253 or not DOMAIN.fullmatch(host):
+            return None
+    return host
+
+
+async def read_hello(reader, kind, *, sniff=False):
     """Read whole TLS records. Never consume a following 0-RTT record."""
     wire, handshake = bytearray(), bytearray()
     for _ in range(32):
@@ -67,7 +100,10 @@ async def read_hello(reader, kind):
         if end > 65536 or (kind == 1 and len(handshake) > end):
             raise ValueError("unexpected ClientHello size or trailing data")
         if len(handshake) >= end:
-            validate_hello(handshake[4:end], kind)
+            body = handshake[4:end]
+            extensions = validate_hello(body, kind)
+            if sniff:
+                return bytes(wire), video_sni(body, extensions)
             return bytes(wire)
     raise ValueError("too many TLS fragments")
 
@@ -185,16 +221,107 @@ def address_groups(addresses, racing):
     return [primary, alternate] if alternate else [primary]
 
 
+def supports_original_dst(sock):
+    """An unconnected listener has no conntrack entry (ENOENT) on supported kernels."""
+    level, _, length = ORIGINAL_LAYOUT[sock.family]
+    try:
+        return len(sock.getsockopt(level, SO_ORIGINAL_DST, length)) == length
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def original_destination(writer):
+    """Recover the pre-REDIRECT address. Never accept a client-supplied target."""
+    sock = writer.get_extra_info("socket")
+    family = sock.family
+    if family not in ORIGINAL_LAYOUT:
+        raise ValueError("unexpected address family")
+    level, offset, length = ORIGINAL_LAYOUT[family]
+    raw = sock.getsockopt(level, SO_ORIGINAL_DST, length)
+    if len(raw) != length or struct.unpack_from("H", raw)[0] != family:
+        raise ValueError("missing original destination")
+    ip = ipaddress.ip_address(raw[offset:offset + (4 if offset == 4 else 16)])
+    if raw[2:4] != b"\x01\xbb" or not ip.is_global or ip.is_multicast:
+        raise ValueError("not a public TCP 443 redirect")
+    addr = (str(ip), 443) if family == socket.AF_INET else (str(ip), 443, 0, 0)
+    return family, addr
+
+
+class Prefix:
+    """Preserve every consumed byte if TLS sniffing times out or declines a stream."""
+    def __init__(self, reader):
+        self.reader = reader
+        self.data = bytearray()
+
+    async def readexactly(self, size):
+        start = len(self.data)
+        end = start + size
+        while len(self.data) < end:
+            block = await self.reader.read(end - len(self.data))
+            if not block:
+                raise EOFError
+            self.data.extend(block)
+            if self.data[0] != 22:
+                raise ValueError("not TLS")
+        return bytes(self.data[start:])
+
+
+async def transparent_open(reader, writer, racing, progress):
+    original = original_destination(writer)
+    prefix = Prefix(reader)
+    started = time.monotonic()
+    if racing and not os.path.exists(TRANSPARENT_OFF):
+        progress["phase"] = "sniff"
+        try:
+            hello, host = await asyncio.wait_for(read_hello(prefix, 1, sniff=True), SNI_TIMEOUT)
+        except (ValueError, EOFError, asyncio.TimeoutError):
+            host = None
+        if host is not None:
+            progress["phase"] = "dns"
+            progress["dns_start"] = time.monotonic()
+            progress["sniff_time"] = progress["dns_start"] - started
+            try:
+                addresses = await asyncio.wait_for(resolve(host), 1.0)
+            except (OSError, asyncio.TimeoutError):
+                addresses = []
+            # SNI alone must not cause fan-out or change an arbitrary destination.
+            if original in addresses:
+                addresses.remove(original)
+                addresses.insert(0, original)
+                return await choose(reader, writer, True, progress, started, addresses, hello)
+            logging.info("ingress=transparent passthrough=unconfirmed_address")
+    progress["phase"] = "passthrough"
+    family, addr = original
+    upstream, output = await asyncio.open_connection(addr[0], addr[1], family=family)
+    try:
+        output.write(prefix.data)
+        return upstream, output
+    except BaseException:
+        output.close()
+        raise
+
+
 async def negotiate(reader, writer, racing, progress):
     host = await socks_request(reader, writer)
     started = time.monotonic()
+    progress["phase"] = "dns"
+    try:
+        addresses = await resolve(host)
+    except OSError:
+        writer.write(reply(4))
+        raise
+    return await choose(reader, writer, racing, progress, started, addresses)
+
+
+async def choose(reader, writer, racing, progress, started, addresses, hello=None):
+    transparent = hello is not None
     sockets = {}
     selected = None
-    connected = False
+    connected = transparent
     timer = None
     try:
-        progress["phase"] = "dns"
-        addresses = await resolve(host)
         resolved = time.monotonic()
         modes = MARKS if racing else {"single": 0}
         groups = address_groups(addresses, racing)
@@ -218,10 +345,11 @@ async def negotiate(reader, writer, racing, progress):
         tcp_ready = time.monotonic()
         if timer is not None:
             timer.cancel()
-        writer.write(reply(0, first[1].get_extra_info("sockname")))
-        connected = True
-        progress["phase"] = "client_hello"
-        hello = await read_hello(reader, 1)
+        if not transparent:
+            writer.write(reply(0, first[1].get_extra_info("sockname")))
+            connected = True
+            progress["phase"] = "client_hello"
+            hello = await read_hello(reader, 1)
         sent = time.monotonic()
         progress["phase"] = "server_hello"
 
@@ -247,10 +375,11 @@ async def negotiate(reader, writer, racing, progress):
         progress["phase"] = "handoff"
         family = ipaddress.ip_address(selected.get_extra_info("sockname")[0]).version
         logging.info(
-            "path=%s dns_ms=%d tcp_ms=%d client_ms=%d tls_ms=%d hello_ms=%d ip=%d fallback=%s",
-            name, (resolved - started) * 1000, (tcp_ready - resolved) * 1000,
-            (sent - tcp_ready) * 1000, (answered - sent) * 1000, (answered - started) * 1000,
-            family, progress["fallback"],
+            "path=%s dns_ms=%d tcp_ms=%d client_ms=%d tls_ms=%d hello_ms=%d ip=%d fallback=%s ingress=%s",
+            name, (resolved - progress.get("dns_start", started)) * 1000, (tcp_ready - resolved) * 1000,
+            (sent - tcp_ready + progress.get("sniff_time", 0)) * 1000,
+            (answered - sent) * 1000, (answered - started) * 1000,
+            family, progress["fallback"], "transparent" if transparent else "socks",
         )
         writer.write(response)
         return upstream, selected
@@ -315,7 +444,7 @@ class FirstReply:
             return
         FirstReply.retry_after = now + 3
         logging.warning("first_reply_timeout wait_ms=%d", FIRST_REPLY_TIMEOUT * 1000)
-        # Tell the local SOCKS client this was a failure. Normal EOF leaves
+        # Tell the local Xray client this was a failure. Normal EOF leaves
         # Xray waiting for the other half of the stream. Never reset the CDN.
         sock = self.local.get_extra_info("socket")
         if sock is not None:
@@ -357,27 +486,28 @@ def race_enabled():
     return os.path.isfile("/run/zapret2-race.ready") and not os.path.exists("/opt/zapret2/.race-paused")
 
 
-async def handle(reader, writer):
+async def handle(reader, writer, transparent=False):
     output = None
     guard = None
     pumps = []
     started = time.monotonic()
-    progress = {"phase": "socks", "fallback": "off"}
+    progress = {"phase": "original_dst" if transparent else "socks", "fallback": "off"}
     try:
         racing = race_enabled()
-        upstream, output = await asyncio.wait_for(negotiate(reader, writer, racing, progress), HANDSHAKE_TIMEOUT)
-        if racing and os.path.isfile(FIRST_REPLY_FLAG):
+        setup = transparent_open if transparent else negotiate
+        upstream, output = await asyncio.wait_for(setup(reader, writer, racing, progress), HANDSHAKE_TIMEOUT)
+        if racing and progress["phase"] != "passthrough" and os.path.isfile(FIRST_REPLY_FLAG):
             guard = FirstReply(writer, asyncio.current_task().cancel)
         last_io = [time.monotonic()]
         pumps = [asyncio.create_task(pump(reader, output, last_io, guard)),
                  asyncio.create_task(pump(upstream, writer, last_io, guard, down=True))]
         await asyncio.gather(*pumps)
     except (OSError, EOFError, ValueError, asyncio.TimeoutError) as error:
-        if output is None:
+        if output is None and progress["phase"] not in ("passthrough", "original_dst"):
             logging.warning(
-                "handshake failed: %s phase=%s elapsed_ms=%d fallback=%s",
+                "handshake failed: %s phase=%s elapsed_ms=%d fallback=%s ingress=%s",
                 type(error).__name__, progress["phase"], (time.monotonic()-started)*1000,
-                progress["fallback"],
+                progress["fallback"], "transparent" if transparent else "socks",
             )
     finally:
         if guard is not None:
@@ -389,11 +519,42 @@ async def handle(reader, writer):
         writer.close()
 
 
+async def transparent_listeners():
+    async def accept(reader, writer):
+        await handle(reader, writer, transparent=True)
+
+    servers = {}
+    for version, host in ((4, "127.0.0.1"), (6, "::1")):
+        try:
+            servers[version] = await asyncio.start_server(accept, host, TRANSPARENT_PORT, backlog=512)
+        except OSError as error:
+            logging.warning("transparent IPv%d unavailable errno=%s", version, error.errno)
+        else:
+            logging.info("transparent listening on [%s]:%d", host, TRANSPARENT_PORT)
+    return servers
+
+
+def heartbeat(servers, previous=None):
+    """Advertise only families with a working original-destination socket option."""
+    active = set()
+    for version, listener in servers.items():
+        if (listener.is_serving() and listener.sockets
+                and supports_original_dst(listener.sockets[0])):
+            (RUNTIME / f"ipv{version}").touch()
+            active.add(version)
+        elif previous is None or version in previous:
+            logging.warning("transparent IPv%d unavailable: SO_ORIGINAL_DST", version)
+    if servers:
+        asyncio.get_running_loop().call_later(2, heartbeat, servers, active)
+
+
 async def main():
     # Fail startup if systemd did not supply the capability required by this kernel.
     with socket.socket() as test:
         test.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, MARKS["direct"])
     server = await asyncio.start_server(handle, "127.0.0.1", PORT)
+    servers = await transparent_listeners() if RUNTIME.is_dir() else {}
+    heartbeat(servers)
     if "NOTIFY_SOCKET" in os.environ:
         address = os.environ["NOTIFY_SOCKET"]
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
