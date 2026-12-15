@@ -42,12 +42,20 @@ bash <(cat ./install.sh)
 check active enabled on
 systemctl is-active --quiet zapret2-race
 systemctl is-enabled --quiet zapret2-race
+systemctl is-active --quiet zapret2-transparent
 [[ -f /run/zapret2-race.ready ]]
 zapret2 race status | grep -F 'три параллельные'
 hash=$(sha256sum "$config")
 pid=$(cat /run/nfqws2_1.pid)
 relay_pid=$(systemctl show -p MainPID --value zapret2-race)
+zapret2 transparent off | grep -F 'Прозрачный режим выключен'
+[[ -f /opt/zapret2/.transparent-off ]]
+watch_pid=$(systemctl show -p MainPID --value zapret2-transparent)
 bash <(cat ./install.sh)
+[[ $(systemctl show -p MainPID --value zapret2-transparent) == "$watch_pid" ]]
+zapret2 transparent status | grep -F 'Прозрачный режим выключен'
+zapret2 transparent on
+[[ ! -e /opt/zapret2/.transparent-off ]]
 [[ $(systemctl show -p MainPID --value zapret2-race) == "$relay_pid" ]]
 for flag in --node --client --youtube --no-youtube --unknown; do
     if bash ./install.sh "$flag" </dev/null; then
@@ -100,6 +108,8 @@ zapret2 race status | grep -F 'три параллельные'
 zapret2 race stop
 [[ $(systemctl is-active zapret2-race || :) == inactive ]]
 [[ $(systemctl is-enabled zapret2-race || :) == disabled ]]
+[[ $(systemctl is-active zapret2-transparent || :) == inactive ]]
+if nft list table inet zapret2_auto_yt 2>/dev/null; then exit 1; fi
 zapret2 off
 check inactive disabled on
 [[ ! -e /run/zapret2-race.ready ]]

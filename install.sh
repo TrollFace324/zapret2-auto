@@ -14,8 +14,11 @@ readonly ctl=/usr/local/sbin/zapret2
 
 readonly relay=zapret2-race.service
 readonly relay_unit=/etc/systemd/system/$relay
-readonly race_digest=4a50a50b2cdb2fe48ceabea0196228b84a6296b659a8858385480dffa0c6dd2f
-readonly race_url=https://raw.githubusercontent.com/TrollFace324/zapret2-auto/ea0a3efa3fe2eec60543e815ad510f22a36d8b89/race.py
+readonly capture=zapret2-transparent.service
+readonly capture_unit=/etc/systemd/system/$capture
+readonly race_digest=fec77d2712312a4e430552f9c5f61c857c139b3e4366bbbdc471d8161be4c3e9
+readonly transparent_digest=e596221f978508d170c41a97a08ff8f9f169d9e6277bb89bd0ab39f28b65b447
+readonly race_url=https://raw.githubusercontent.com/TrollFace324/zapret2-auto/02bfcec996d58722f5431c7a1a34c271c6140673/race.py
 
 stage=
 backup=
@@ -24,6 +27,7 @@ mode=fresh
 youtube=on
 main_active=1 main_enabled=1 relay_active=1 relay_enabled=1
 had_relay=0 main_touched=0 relay_touched=0
+had_capture=0 capture_active=0 capture_touched=0
 swapped=0 placed=0 committed=0
 declare -a written=()
 
@@ -32,6 +36,10 @@ has() { command -v "$1" >/dev/null 2>&1; }
 
 managed_relay() {
     [[ -f $relay_unit && ! -L $relay_unit ]] && grep -qx '# Managed by zapret2-auto' "$relay_unit"
+}
+
+managed_capture() {
+    [[ -f $capture_unit && ! -L $capture_unit ]] && grep -qx '# Managed by zapret2-auto (transparent)' "$capture_unit"
 }
 
 start_relay() {
@@ -65,6 +73,7 @@ publish() {
 rollback() {
     local dest old failed=0
     echo 'Установка прервана. Восстанавливаю прежние файлы и службы.' >&2
+    if (( capture_touched )); then systemctl stop "$capture" || failed=1; fi
     if (( relay_touched )); then
         systemctl stop "$relay" || failed=1
         if (( ! had_relay )); then systemctl disable "$relay" || failed=1; fi
@@ -99,6 +108,10 @@ rollback() {
         systemctl reset-failed "$relay" 2>/dev/null || :
         systemctl start "$relay" || failed=1
     fi
+    if (( capture_touched && had_capture && capture_active )); then
+        systemctl reset-failed "$capture" 2>/dev/null || :
+        systemctl start "$capture" || failed=1
+    fi
     if (( failed )); then
         echo "Не всё удалось восстановить. Проверь службы и резервную копию $backup." >&2
         return 1
@@ -113,7 +126,7 @@ cleanup() {
     trap - EXIT INT TERM
     set +e
     if [[ -n $pending ]]; then rm -f -- "$pending"; fi
-    if (( ! committed && (placed || swapped || main_touched || relay_touched || ${#written[@]}) )); then
+    if (( ! committed && (placed || swapped || main_touched || relay_touched || capture_touched || ${#written[@]}) )); then
         rollback || exit 1
     fi
     if [[ $stage == /opt/.zapret2-install.* ]]; then rm -rf -- "$stage"; fi
@@ -314,11 +327,13 @@ write_relay_unit() {
 [Unit]
 Description=Local googlevideo TLS relay
 After=network.target zapret2.service
+Wants=zapret2-transparent.service
 
 [Service]
 Type=notify
 TimeoutStartSec=10
 ExecStart=/usr/bin/python3 -I -B /opt/zapret2/race.py
+RuntimeDirectory=zapret2-race
 Restart=on-failure
 RestartSec=3
 DynamicUser=yes
@@ -331,10 +346,41 @@ PrivateDevices=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=yes
-LimitNOFILE=4096
+LimitNOFILE=16384
 
 [Install]
 WantedBy=multi-user.target
+UNIT
+}
+
+write_capture_unit() {
+    cat > "$1" <<'UNIT'
+# Managed by zapret2-auto (transparent)
+[Unit]
+Description=Local Remnawave TCP redirect for zapret2-auto
+BindsTo=zapret2-race.service
+PartOf=zapret2-race.service
+After=zapret2-race.service
+
+[Service]
+Type=notify
+TimeoutStartSec=15
+TimeoutStopSec=10
+RuntimeDirectory=zapret2-transparent
+ExecStart=/usr/bin/python3 -I -B /opt/zapret2/transparent.py
+ExecStopPost=/usr/bin/python3 -I -B /opt/zapret2/transparent.py --cleanup
+Restart=on-failure
+RestartSec=3
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
 UNIT
 }
 
@@ -350,8 +396,10 @@ readonly root=/opt/zapret2
 readonly unit=zapret2.service
 readonly relay=zapret2-race.service
 readonly relay_unit=/etc/systemd/system/$relay
+readonly capture=zapret2-transparent.service
+readonly capture_unit=/etc/systemd/system/$capture
 HEADER
-        declare -f die youtube_rules render_client managed_relay start_relay
+        declare -f die youtube_rules render_client managed_relay managed_capture start_relay
         cat <<'CONTROL'
 
 set_youtube() (
@@ -411,11 +459,60 @@ enable_race() (
     trap - EXIT
 )
 
+refresh_capture() {
+    if managed_capture && systemctl is-active --quiet "$relay"; then
+        systemctl restart "$capture" || die 'Проверь zapret2 transparent logs.'
+    fi
+}
+
+transparent_status() {
+    local file=/run/zapret2-transparent/status message
+    if [[ -e $root/.transparent-off ]]; then
+        echo 'Прозрачный режим выключен.'
+    elif [[ -e $root/.race-paused || ! -f /run/zapret2-race.ready ]]; then
+        echo 'Прозрачный режим приостановлен вместе с параллельными подключениями.'
+    elif ! systemctl is-active --quiet "$capture" || [[ ! -s $file ]]; then
+        echo 'Прозрачный режим не запущен. Проверь zapret2 transparent logs.'
+    else
+        message=$(<"$file")
+        if [[ $message == 'Прозрачный режим активен'* ]]; then
+            if ! nft -n list set inet zapret2_auto_yt active 2>/dev/null | grep -qw 443; then
+                echo 'Прозрачное перенаправление временно неактивно. Проверь zapret2 transparent logs.'
+                return
+            fi
+            echo "$message"
+            nft -n list chain inet zapret2_auto_yt output 2>/dev/null |
+                awk '/redirect to/ { for(i=1;i<=NF;i++) if($i=="packets") total+=$(i+1) }
+                    END {print "TCP-соединений на проверке с момента установки правил — " total+0}' || :
+        else
+            echo "$message"
+        fi
+    fi
+}
+
+transparent_control() {
+    case ${1-status} in
+        logs) exec journalctl -u "$capture" -u "$relay" -n 80 --no-pager -o cat ;;
+        on|off)
+            lock
+            managed_capture || die 'Повтори команду установки для обновления прозрачного режима.'
+            if [[ $1 == off ]]; then
+                touch "$root/.transparent-off"
+            else
+                rm -f -- "$root/.transparent-off"
+            fi
+            refresh_capture ;;
+        status) ;;
+        *) usage ;;
+    esac
+    transparent_status
+}
+
 race_control() {
     local state
     case ${1-status} in
         logs) exec journalctl -u "$relay" -n 80 --no-pager ;;
-        on) lock; enable_race ;;
+        on) lock; enable_race; refresh_capture ;;
         first-reply)
             case ${2-status} in
                 on|off)
@@ -432,7 +529,12 @@ race_control() {
         off|stop)
             lock
             managed_relay || die 'Локальное реле zapret2-auto не установлено.'
-            if [[ $1 == off ]]; then touch "$root/.race-paused"; else systemctl disable --now "$relay"; fi ;;
+            if [[ $1 == off ]]; then
+                touch "$root/.race-paused"
+                refresh_capture
+            else
+                systemctl disable --now "$relay"
+            fi ;;
         status) ;;
         *) usage ;;
     esac
@@ -451,6 +553,7 @@ race_control() {
     elif [[ ${1-} == first-reply ]]; then
         echo 'Ограничение ожидания первого ответа — выключено.'
     fi
+    transparent_status
 }
 
 usage() {
@@ -458,6 +561,7 @@ usage() {
     echo 'zapret2 youtube {on|off|status}' >&2
     echo 'zapret2 race {on|off|stop|status|logs}' >&2
     echo 'zapret2 race first-reply {on|off|status}' >&2
+    echo 'zapret2 transparent {on|off|status|logs}' >&2
     exit 2
 }
 
@@ -469,6 +573,11 @@ lock() {
 if (( EUID != 0 )); then die 'Запусти команду от root или через sudo.'; fi
 command=${1-status}
 case $command in
+    transparent)
+        (( $# <= 2 )) || usage
+        shift
+        transparent_control "$@"
+        exit 0 ;;
     race)
         (( $# <= 2 )) || { [[ $2 == first-reply && $# == 3 ]] || usage; }
         shift
@@ -582,27 +691,46 @@ inspect_install() {
         [[ $had_relay == 1 && -f $root/race.py && ! -L $root/race.py ]] ||
             die "Проверь существующий $root/race.py."
     fi
+    if [[ -e $capture_unit || -L $capture_unit ]]; then
+        if [[ $mode == fresh ]] || ! managed_capture; then die "Занят $capture_unit."; fi
+        had_capture=1
+        if systemctl is-active --quiet "$capture"; then capture_active=1; fi
+    else
+        [[ $(systemctl show -p LoadState --value "$capture") == not-found ]] ||
+            die "Обнаружена другая служба $capture."
+    fi
+    if [[ -e $root/transparent.py || -L $root/transparent.py ]]; then
+        [[ $had_capture == 1 && -f $root/transparent.py && ! -L $root/transparent.py ]] ||
+            die "Проверь существующий $root/transparent.py."
+    fi
 }
 
-prepare_relay() {
-    local capability
-    if [[ -f $root/race.py ]] && printf '%s  %s\n' "$race_digest" "$root/race.py" | sha256sum -c --status -; then
-        cp -- "$root/race.py" "$stage/race.py"
+prepare_python() {
+    local file=$1 expected=$2 source=$3
+    if [[ -f $root/$file ]] && printf '%s  %s\n' "$expected" "$root/$file" | sha256sum -c --status -; then
+        cp -- "$root/$file" "$stage/$file"
     else
-        echo 'Скачиваю реле для параллельного подключения…'
+        echo "Скачиваю $file…"
         curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
-            --connect-timeout 15 --max-time 90 "$race_url" -o "$stage/race.py"
+            --connect-timeout 15 --max-time 90 "$source" -o "$stage/$file"
     fi
-    printf '%s  %s\n' "$race_digest" "$stage/race.py" | sha256sum -c --status - ||
-        die 'Не совпала контрольная сумма race.py. Повтори команду установки.'
-    chmod 0644 "$stage/race.py"
+    printf '%s  %s\n' "$expected" "$stage/$file" | sha256sum -c --status - ||
+        die "Не совпала контрольная сумма $file. Повтори команду установки."
+    chmod 0644 "$stage/$file"
     /usr/bin/python3 -I -B -c 'import socket, sys
 if sys.version_info < (3, 9) or not hasattr(socket, "SO_MARK"):
     sys.exit("Нужен Python 3.9+ с SO_MARK.")
 with open(sys.argv[1], "rb") as f:
-    compile(f.read(), sys.argv[1], "exec")' "$stage/race.py"
+    compile(f.read(), sys.argv[1], "exec")' "$stage/$file"
+}
+
+prepare_relay() {
+    local capability
+    prepare_python race.py "$race_digest" "$race_url"
+    prepare_python transparent.py "$transparent_digest" "${race_url%/*}/transparent.py"
     capability=$(relay_capability)
     write_relay_unit "$stage/relay" "$capability"
+    write_capture_unit "$stage/capture"
 }
 
 prepare_release() {
@@ -629,7 +757,7 @@ prepare_release() {
     else
         # Keep user lists, hooks and local state. The old tree is also retained in full.
         local path
-        for path in .race-paused .race-first-reply .client-config; do
+        for path in .race-paused .race-first-reply .transparent-off .client-config; do
             if [[ -f $root/$path && ! -L $root/$path ]]; then cp -p -- "$root/$path" "$tree/"; fi
         done
         if [[ -d $root/ipset ]]; then
@@ -649,7 +777,7 @@ prepare_release() {
 
 install_client() {
     local config=$root/config tree=$stage/zapret2-$version
-    local restart_main=0 restart_relay=0 reload=0
+    local restart_main=0 restart_relay=0 restart_capture=0 reload=0
     prepare_relay
     if [[ $mode != update ]]; then prepare_release; fi
     if [[ $mode == fresh ]]; then config=$stage/base; fi
@@ -661,6 +789,8 @@ install_client() {
     if [[ $mode != update ]] || ! cmp -s "$root/config" "$stage/config"; then restart_main=1; fi
     if ! cmp -s "$stage/relay" "$relay_unit"; then restart_relay=1; reload=1; fi
     if ! cmp -s "$stage/race.py" "$root/race.py"; then restart_relay=1; fi
+    if ! cmp -s "$stage/capture" "$capture_unit"; then restart_capture=1; reload=1; fi
+    if ! cmp -s "$stage/transparent.py" "$root/transparent.py"; then restart_capture=1; fi
     if [[ $mode == upgrade ]]; then
         backup=$(mktemp -d /opt/.zapret2-backup.XXXXXXXX)
         if (( main_active )); then
@@ -677,16 +807,19 @@ install_client() {
         mv -T -- "$stage/config" "$tree/config"
         mv -T -- "$stage/healthcheck" "$tree/healthcheck"
         mv -T -- "$stage/race.py" "$tree/race.py"
+        mv -T -- "$stage/transparent.py" "$tree/transparent.py"
         mv -T -- "$tree" "$root"
         placed=1
     else
         publish "$stage/config" "$root/config"
         publish "$stage/healthcheck" "$root/healthcheck"
         publish "$stage/race.py" "$root/race.py"
+        publish "$stage/transparent.py" "$root/transparent.py"
     fi
     publish "$stage/cli" "$ctl"
     if [[ $mode == fresh ]]; then publish "$stage/service" "$unit"; reload=1; fi
     publish "$stage/relay" "$relay_unit"
+    publish "$stage/capture" "$capture_unit"
     if (( reload )); then systemctl daemon-reload; fi
 
     if (( main_active )); then
@@ -703,10 +836,19 @@ install_client() {
     if (( relay_active )); then
         if (( ! had_relay )) || ! systemctl is-active --quiet "$relay"; then
             relay_touched=1
+            capture_touched=1
             start_relay start
         elif (( restart_relay )); then
             relay_touched=1
+            capture_touched=1
             start_relay restart
+        fi
+        if (( restart_capture && ! relay_touched )); then
+            capture_touched=1
+            systemctl restart "$capture"
+        elif ! systemctl is-active --quiet "$capture"; then
+            capture_touched=1
+            systemctl start "$capture"
         fi
     fi
     if (( ! had_relay && relay_enabled )); then
@@ -720,9 +862,8 @@ install_client() {
     committed=1
     if [[ $mode == upgrade ]]; then echo "Прежняя версия сохранена в $backup/previous."; fi
     echo "Готово. Установлен zapret2 $version."
-    echo 'Управление — zapret2 status | youtube status | race status | race logs'
-    echo 'Для Remnawave один раз добавь маршрут в профиль ноды, если он ещё не настроен.'
-    echo 'https://github.com/TrollFace324/zapret2-auto/blob/main/remnawave.json'
+    echo 'Управление — zapret2 status | youtube status | race status | transparent status'
+    echo 'Для прозрачного режима на Remnawave нужен исходящий DIRECT к YouTube. Настройки Xray не изменены.'
 }
 
 main() {

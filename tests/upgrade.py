@@ -43,6 +43,9 @@ case "$1" in
             echo "300 42" > proc/net/netfilter/nfnetlink_queue
             tr ' \n' '\0' < opt/zapret2/config > proc/42/cmdline
             opt/zapret2/healthcheck
+        elif [[ $name == zapret2-transparent ]]; then
+            test -s opt/zapret2/transparent.py
+            test -f zapret2-race.active
         else
             test -s opt/zapret2/race.py
         fi
@@ -55,6 +58,7 @@ CURL = r"""
 case "$*" in
     *.tar.gz*) src=release.tar.gz ;;
     *race.py*) src=race.py ;;
+    *transparent.py*) src=transparent.py ;;
     *) exit 5 ;;
 esac
 echo "download $src" >> "$HOST/calls"
@@ -118,6 +122,7 @@ class UpgradeTests(unittest.TestCase):
         with tarfile.open(release, "w:gz") as archive:
             archive.add(tree, arcname=tree.name)
         shutil.copyfile(REPO / "race.py", h / "downloads/race.py")
+        shutil.copyfile(REPO / "transparent.py", h / "downloads/transparent.py")
         digest = hashlib.sha256(release.read_bytes()).hexdigest()
         script = (REPO / "install.sh").read_text()
         script = re.sub(r"(?m)^readonly digest=.*$", f"readonly digest={digest}", script)
@@ -155,6 +160,9 @@ class UpgradeTests(unittest.TestCase):
     def check_active(self):
         self.assertEqual((self.app / ".zapret2-auto").read_text().strip(), "v1.0.9")
         self.assertEqual((self.app / "race.py").read_bytes(), (REPO / "race.py").read_bytes())
+        self.assertEqual((self.app / "transparent.py").read_bytes(), (REPO / "transparent.py").read_bytes())
+        self.assertTrue((self.host / "zapret2-transparent.active").is_file())
+        self.assertIn("Wants=zapret2-transparent.service", self.unit.with_name("zapret2-race.service").read_text())
         self.assertEqual(self.config.read_text().count("--filter-mark="), 3)
         self.assertTrue((self.host / "run/zapret2-race.ready").exists())
         for name in ("zapret2", "zapret2-race"):
@@ -234,12 +242,59 @@ class UpgradeTests(unittest.TestCase):
         (self.app / ".race-paused").touch()
         (self.host / "zapret2-race.active").unlink()
         (self.host / "zapret2-race.enabled").unlink()
+        (self.host / "zapret2-transparent.active").unlink()
         (self.app / "race.py").write_text("# previous relay\n")
         self.install()
         self.assertEqual((self.app / "race.py").read_bytes(), (REPO / "race.py").read_bytes())
         self.assertTrue((self.app / ".race-paused").exists())
         self.assertFalse((self.host / "zapret2-race.active").exists())
         self.assertFalse((self.host / "zapret2-race.enabled").exists())
+        self.assertFalse((self.host / "zapret2-transparent.active").exists())
+
+    def test_existing_socks_only_update_then_repeat(self):
+        self.install()
+        (self.app / "transparent.py").unlink()
+        self.unit.with_name("zapret2-transparent.service").unlink()
+        (self.host / "zapret2-transparent.active").unlink()
+        relay = self.unit.with_name("zapret2-race.service")
+        relay.write_text(relay.read_text().replace("Wants=zapret2-transparent.service\n", ""))
+        (self.app / ".race-first-reply").touch()
+        (self.app / "race.py").write_text("# previous SOCKS relay\n")
+        previous = self.config.read_bytes()
+        calls = self.host / "calls"
+        calls.write_text("")
+        self.install()
+        self.check_active()
+        self.assertEqual(previous, self.config.read_bytes())
+        self.assertTrue((self.app / ".race-first-reply").is_file())
+        self.assertNotIn("restart zapret2.service", calls.read_text())
+        self.assertNotIn("download release.tar.gz", calls.read_text())
+        (self.app / ".transparent-off").touch()
+        calls.write_text("")
+        self.install()
+        self.check_active()
+        self.assertTrue((self.app / ".transparent-off").is_file())
+        self.assertNotRegex(calls.read_text(), r"(?m)^(download|start|restart|stop|disable|enable) ")
+
+    def test_preserve_unmanaged_capture_service(self):
+        self.old_client("v1.0.9")
+        other = self.unit.with_name("zapret2-transparent.service")
+        other.write_text("custom unit\n")
+        self.install(success=False)
+        self.assertEqual(other.read_text(), "custom unit\n")
+        self.assertFalse((self.app / "transparent.py").exists())
+        self.assertNotIn("download ", (self.host / "calls").read_text())
+
+    def test_capture_upgrade_failure_preserves_working_relay(self):
+        self.install()
+        (self.app / "transparent.py").write_text("# old capture\n")
+        calls = self.host / "calls"
+        calls.write_text("")
+        (self.host / "zapret2-transparent.fail").touch()
+        self.install(success=False)
+        self.assertEqual((self.app / "transparent.py").read_text(), "# old capture\n")
+        self.assertTrue((self.host / "zapret2-transparent.active").is_file())
+        self.assertNotRegex(calls.read_text(), r"(?m)^(start|restart|stop) zapret2(-race)?\.service")
 
     def test_inbound_node_untouched(self):
         self.old_client("v1.0.9")
@@ -287,9 +342,11 @@ class UpgradeTests(unittest.TestCase):
     def test_keep_first_reply_preference_across_core_upgrade(self):
         self.old_client("v1.0.8")
         (self.app / ".race-first-reply").touch()
+        (self.app / ".transparent-off").touch()
         self.install()
         self.check_active()
         self.assertTrue((self.app / ".race-first-reply").is_file())
+        self.assertTrue((self.app / ".transparent-off").is_file())
 
     def test_upgrade_older_installer(self):
         self.check_upgrade("v1.0.9")
@@ -333,6 +390,11 @@ class UpgradeTests(unittest.TestCase):
     def test_failed_relay_start(self):
         self.check_rollback("v1.0.9", "zapret2-race.fail")
 
+    def test_failed_capture_start(self):
+        self.check_rollback("v1.0.9", "zapret2-transparent.fail")
+        self.assertFalse(self.unit.with_name("zapret2-transparent.service").exists())
+        self.assertFalse((self.app / "transparent.py").exists())
+
     def check_bad_download(self, name):
         self.old_client("v1.0.8")
         original = self.config.read_bytes()
@@ -350,6 +412,9 @@ class UpgradeTests(unittest.TestCase):
 
     def test_bad_relay_digest(self):
         self.check_bad_download("race.py")
+
+    def test_bad_capture_digest(self):
+        self.check_bad_download("transparent.py")
 
 
 if __name__ == "__main__":

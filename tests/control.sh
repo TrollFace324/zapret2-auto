@@ -27,6 +27,8 @@ case "$1" in
         if [[ $2 == zapret2-race.service ]]; then
             [[ ! -f fail-bind ]] || exit 8
             touch active
+        elif [[ $2 == zapret2-transparent.service ]]; then
+            [[ -f active ]] || exit 9
         elif [[ -f fail-config ]]; then
             rm fail-config
             exit 9
@@ -59,7 +61,9 @@ echo 'unrelated service' > "$test_unit"
 if "$cli" race stop 2>/dev/null; then exit 1; fi
 if "$cli" race on 2>/dev/null; then exit 1; fi
 if "$cli" race first-reply on 2>/dev/null; then exit 1; fi
+if "$cli" transparent on 2>/dev/null; then exit 1; fi
 write_relay_unit "$test_unit"
+write_capture_unit "$tmp/zapret2-transparent.service"
 cp race.py "$tmp/race.py"
 for failure in fail-bind fail-config; do
     touch "$tmp/$failure"
@@ -73,7 +77,13 @@ done
 cmp race.py "$tmp/race.py"
 [[ -f $tmp/enabled && -f $tmp/active ]]
 [[ $(grep -c -- '--filter-mark=' "$tmp/config") == 3 ]]
-if command -v systemd-analyze >/dev/null; then systemd-analyze verify "$test_unit"; fi
+if command -v systemd-analyze >/dev/null; then systemd-analyze verify "$test_unit" "$tmp/zapret2-transparent.service"; fi
+"$cli" transparent off | grep 'выключен'
+[[ -f $tmp/.transparent-off ]]
+"$cli" transparent on >/dev/null
+[[ ! -e $tmp/.transparent-off ]]
+if "$cli" transparent unknown 2>/dev/null; then exit 1; fi
+if "$cli" transparent on extra 2>/dev/null; then exit 1; fi
 "$cli" race first-reply status | grep 'выключено'
 if "$cli" race first-reply invalid 2>/dev/null; then exit 1; fi
 if "$cli" race first-reply on extra 2>/dev/null; then exit 1; fi
