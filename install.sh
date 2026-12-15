@@ -466,7 +466,7 @@ refresh_capture() {
 }
 
 transparent_status() {
-    local file=/run/zapret2-transparent/status message
+    local file=/run/zapret2-transparent/status message lease
     if [[ -e $root/.transparent-off ]]; then
         echo 'Прозрачный режим выключен.'
     elif [[ -e $root/.race-paused || ! -f /run/zapret2-race.ready ]]; then
@@ -476,7 +476,9 @@ transparent_status() {
     else
         message=$(<"$file")
         if [[ $message == 'Прозрачный режим активен'* ]]; then
-            if ! nft -n list set inet zapret2_auto_yt active 2>/dev/null | grep -qw 443; then
+            # Read the complete set. grep -q in a pipe can give nft SIGPIPE under pipefail.
+            if ! lease=$(nft -n list set inet zapret2_auto_yt active 2>/dev/null) ||
+                    ! grep -qw 443 <<< "$lease"; then
                 echo 'Прозрачное перенаправление временно неактивно. Проверь zapret2 transparent logs.'
                 return
             fi

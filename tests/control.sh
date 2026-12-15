@@ -82,6 +82,28 @@ if command -v systemd-analyze >/dev/null; then systemd-analyze verify "$test_uni
 [[ -f $tmp/.transparent-off ]]
 "$cli" transparent on >/dev/null
 [[ ! -e $tmp/.transparent-off ]]
+mkdir "$tmp/zapret2-transparent"
+echo 'Прозрачный режим активен — Remnawave, TCP 443, IPv4/IPv6.' > "$tmp/zapret2-transparent/status"
+cat > "$tmp/nft" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+    '-n list set inet zapret2_auto_yt active')
+        [[ ! -f $TEST_ROOT/expired ]] || exit 0
+        echo 'elements = { 443 expires 10s }'
+        # A reader exiting before the last write would incorrectly fail with SIGPIPE.
+        printf '%262144s\n' '}' ;;
+    '-n list chain inet zapret2_auto_yt output')
+        echo 'counter packets 3 bytes 180 redirect to :19084'
+        echo 'counter packets 5 bytes 300 redirect to :19084' ;;
+    *) exit 20 ;;
+esac
+STUB
+chmod +x "$tmp/nft"
+"$cli" transparent status | grep 'установки правил — 8'
+touch "$tmp/expired"
+"$cli" transparent status | grep 'временно неактивно'
+rm -f -- "$tmp/expired" "$tmp/nft" "$tmp/zapret2-transparent/status"
 if "$cli" transparent unknown 2>/dev/null; then exit 1; fi
 if "$cli" transparent on extra 2>/dev/null; then exit 1; fi
 "$cli" race first-reply status | grep 'выключено'
