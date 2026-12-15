@@ -173,6 +173,25 @@ class UpgradeTests(unittest.TestCase):
         self.assertNotIn("download ", calls)
         self.assertNotRegex(calls, r"(?m)^(start|restart|stop|disable|enable) ")
 
+    def test_running_relay_update_only_restarts_relay_once(self):
+        self.install()
+        self.assertFalse((self.app / ".race-first-reply").exists())
+        (self.app / ".race-first-reply").touch()
+        previous = self.config.read_bytes()
+        (self.app / "race.py").write_text("# previous relay\n")
+        calls = self.host / "calls"
+        calls.write_text("")
+        self.install()
+        self.check_active()
+        self.assertEqual(self.config.read_bytes(), previous)
+        self.assertTrue((self.app / ".race-first-reply").is_file())
+        actions = re.findall(r"(?m)^(?:download|start|restart|stop|disable|enable) .*", calls.read_text())
+        self.assertEqual(actions, ["download race.py", "restart zapret2-race.service"])
+        calls.write_text("")
+        self.install()
+        self.check_active()
+        self.assertNotRegex(calls.read_text(), r"(?m)^(download|start|restart|stop|disable|enable) ")
+
     def test_ubuntu_515_needs_net_admin(self):
         self.old_client("v1.0.9")
         (self.host / "kernel").write_text("5.15.0-138-generic\n")
@@ -264,6 +283,13 @@ class UpgradeTests(unittest.TestCase):
         for root in (self.app, backup):
             self.assertEqual((root / "ipset/custom.txt").read_text(), "local.example\n")
             self.assertEqual((root / "init.d/sysv/custom.d/custom.sh").read_text(), "# local hook\n")
+
+    def test_keep_first_reply_preference_across_core_upgrade(self):
+        self.old_client("v1.0.8")
+        (self.app / ".race-first-reply").touch()
+        self.install()
+        self.check_active()
+        self.assertTrue((self.app / ".race-first-reply").is_file())
 
     def test_upgrade_older_installer(self):
         self.check_upgrade("v1.0.9")

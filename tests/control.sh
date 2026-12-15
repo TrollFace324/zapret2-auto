@@ -58,6 +58,7 @@ cli=$tmp/cli
 echo 'unrelated service' > "$test_unit"
 if "$cli" race stop 2>/dev/null; then exit 1; fi
 if "$cli" race on 2>/dev/null; then exit 1; fi
+if "$cli" race first-reply on 2>/dev/null; then exit 1; fi
 write_relay_unit "$test_unit"
 cp race.py "$tmp/race.py"
 for failure in fail-bind fail-config; do
@@ -73,8 +74,19 @@ cmp race.py "$tmp/race.py"
 [[ -f $tmp/enabled && -f $tmp/active ]]
 [[ $(grep -c -- '--filter-mark=' "$tmp/config") == 3 ]]
 if command -v systemd-analyze >/dev/null; then systemd-analyze verify "$test_unit"; fi
+"$cli" race first-reply status | grep 'выключено'
+if "$cli" race first-reply invalid 2>/dev/null; then exit 1; fi
+if "$cli" race first-reply on extra 2>/dev/null; then exit 1; fi
+if "$cli" race on extra 2>/dev/null; then exit 1; fi
+[[ ! -e $tmp/.race-first-reply ]]
+"$cli" race first-reply on | grep '900 мс'
+[[ -f $tmp/.race-first-reply ]]
+"$cli" race status | grep '900 мс'
 "$cli" race off | grep 'одно соединение'
 "$cli" race on | grep 'три параллельные'
+"$cli" race first-reply | grep '900 мс'
+"$cli" race first-reply off | grep 'выключено'
+[[ ! -e $tmp/.race-first-reply ]]
 if grep -qx 'restart zapret2-race.service' "$tmp/calls"; then exit 1; fi
 "$cli" youtube off
 "$cli" race status | grep 'одно соединение'

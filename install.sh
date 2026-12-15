@@ -14,8 +14,8 @@ readonly ctl=/usr/local/sbin/zapret2
 
 readonly relay=zapret2-race.service
 readonly relay_unit=/etc/systemd/system/$relay
-readonly race_digest=89a4d81bc0c2767f88e32dbbd556e5dc724338c8ef36cc34456b0d52e2c0d324
-readonly race_url=https://raw.githubusercontent.com/TrollFace324/zapret2-auto/b7cf6d17175af703bbfba866f539e512d0e5ecf8/race.py
+readonly race_digest=4a50a50b2cdb2fe48ceabea0196228b84a6296b659a8858385480dffa0c6dd2f
+readonly race_url=https://raw.githubusercontent.com/TrollFace324/zapret2-auto/ea0a3efa3fe2eec60543e815ad510f22a36d8b89/race.py
 
 stage=
 backup=
@@ -416,6 +416,19 @@ race_control() {
     case ${1-status} in
         logs) exec journalctl -u "$relay" -n 80 --no-pager ;;
         on) lock; enable_race ;;
+        first-reply)
+            case ${2-status} in
+                on|off)
+                    lock
+                    managed_relay || die 'Локальное реле zapret2-auto не установлено.'
+                    if [[ $2 == on ]]; then
+                        touch "$root/.race-first-reply"
+                    else
+                        rm -f -- "$root/.race-first-reply"
+                    fi ;;
+                status) ;;
+                *) usage ;;
+            esac ;;
         off|stop)
             lock
             managed_relay || die 'Локальное реле zapret2-auto не установлено.'
@@ -431,7 +444,12 @@ race_control() {
     elif [[ -e $root/.race-paused || ! -f /run/zapret2-race.ready ]]; then
         echo 'SOCKS5 127.0.0.1:19083 — одно соединение с текущим профилем.'
     else
-        echo 'SOCKS5 127.0.0.1:19083 — три параллельные попытки для googlevideo.com:443.'
+        echo 'SOCKS5 127.0.0.1:19083 — три параллельные попытки для googlevideo.com:443, при задержке TCP или TLS — ещё три по второму семейству IP, если оно доступно.'
+    fi
+    if [[ -f $root/.race-first-reply ]]; then
+        echo 'Ограничение ожидания первого ответа — включено (900 мс, только в режиме race on).'
+    elif [[ ${1-} == first-reply ]]; then
+        echo 'Ограничение ожидания первого ответа — выключено.'
     fi
 }
 
@@ -439,6 +457,7 @@ usage() {
     echo 'zapret2 {on|off|start|stop|restart|status|logs}' >&2
     echo 'zapret2 youtube {on|off|status}' >&2
     echo 'zapret2 race {on|off|stop|status|logs}' >&2
+    echo 'zapret2 race first-reply {on|off|status}' >&2
     exit 2
 }
 
@@ -451,7 +470,7 @@ if (( EUID != 0 )); then die 'Запусти команду от root или ч�
 command=${1-status}
 case $command in
     race)
-        (( $# <= 2 )) || usage
+        (( $# <= 2 )) || { [[ $2 == first-reply && $# == 3 ]] || usage; }
         shift
         race_control "$@"
         exit 0 ;;
@@ -610,7 +629,7 @@ prepare_release() {
     else
         # Keep user lists, hooks and local state. The old tree is also retained in full.
         local path
-        for path in .race-paused .client-config; do
+        for path in .race-paused .race-first-reply .client-config; do
             if [[ -f $root/$path && ! -L $root/$path ]]; then cp -p -- "$root/$path" "$tree/"; fi
         done
         if [[ -d $root/ipset ]]; then
