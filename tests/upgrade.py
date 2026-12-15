@@ -14,7 +14,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 TOOLS = """awk bash cat chmod cmp cp cut dirname flock grep gzip install ln mkdir
            mktemp mv readlink rm rmdir sed sh sha256sum sleep sort stat tar touch
-           tr uname""".split()
+           tr""".split()
 CONFIG = 'MODE_FILTER=none\nNFQWS2_OPT="base"\nNFQWS2_ENABLE=1\nFWTYPE=nftables\n'
 USER_SETTING = "LOCAL_OPTION=preserve-me\n"
 SYSTEMCTL = r"""
@@ -61,6 +61,15 @@ echo "download $src" >> "$HOST/calls"
 while [[ $1 != -o ]]; do shift; done
 cp "$HOST/downloads/$src" "$2"
 """
+PROBE = r"""
+echo "probe $*" >> "$HOST/calls"
+case "$*" in
+    *AmbientCapabilities=CAP_NET_RAW*CapabilityBoundingSet=CAP_NET_RAW*) which=raw ;;
+    *AmbientCapabilities=CAP_NET_ADMIN*CapabilityBoundingSet=CAP_NET_ADMIN*) which=admin ;;
+    *) exit 99 ;;
+esac
+if [[ -f $HOST/$which.error ]]; then exit "$(cat "$HOST/$which.error")"; fi
+"""
 
 
 def executable(path, commands):
@@ -87,10 +96,13 @@ class UpgradeTests(unittest.TestCase):
         for name in TOOLS:
             (tools / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
         executable(tools / "systemctl", SYSTEMCTL)
+        executable(tools / "systemd-run", PROBE)
+        executable(tools / "uname", 'if [[ $1 == -r ]]; then cat "$HOST/kernel"; else echo Linux; fi')
+        (h / "kernel").write_text("6.6.0\n")
         executable(tools / "curl", CURL)
         executable(tools / "nft", 'if [[ $* == *"list table inet"* ]]; then echo "tcp dport 443 queue num 300 bypass"; fi')
-        for cmd in ("journalctl", "ip"):
-            executable(tools / cmd, "exit 0")
+        executable(tools / "journalctl", "echo 'relay start error from journal'")
+        executable(tools / "ip", "exit 0")
 
         # Exercise the real checksum, extraction and template logic without a network.
         tree = h / "zapret2-v1.0.9"
@@ -120,6 +132,7 @@ class UpgradeTests(unittest.TestCase):
             env={"PATH": str(self.host / "bin"), "HOST": str(self.host)},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result
 
     def old_client(self, version, enabled=True):
         shutil.copytree(self.host / "zapret2-v1.0.9", self.app)
@@ -160,6 +173,43 @@ class UpgradeTests(unittest.TestCase):
         self.assertNotIn("download ", calls)
         self.assertNotRegex(calls, r"(?m)^(start|restart|stop|disable|enable) ")
 
+    def test_ubuntu_515_needs_net_admin(self):
+        self.old_client("v1.0.9")
+        (self.host / "kernel").write_text("5.15.0-138-generic\n")
+        (self.host / "raw.error").write_text("77")
+        self.install()
+        self.check_active()
+        unit = self.unit.with_name("zapret2-race.service").read_text()
+        self.assertIn("AmbientCapabilities=CAP_NET_ADMIN\n", unit)
+        self.assertIn("CapabilityBoundingSet=CAP_NET_ADMIN\n", unit)
+        self.assertNotIn("CAP_NET_RAW", unit)
+        self.assertIn("DynamicUser=yes", unit)
+
+    def test_backport_keeps_net_raw(self):
+        (self.host / "kernel").write_text("5.15.0-custom\n")
+        self.install()
+        unit = self.unit.with_name("zapret2-race.service").read_text()
+        self.assertIn("AmbientCapabilities=CAP_NET_RAW\n", unit)
+        self.assertNotIn("CAP_NET_ADMIN", unit)
+
+    def test_probe_failure_leaves_services_untouched(self):
+        self.old_client("v1.0.9")
+        original = self.config.read_bytes()
+        for kernel, code, try_admin in [("5.15.0", "77", True), ("5.15.0", "1", False),
+                                        ("5.17.0", "77", False), ("6.6.0", "77", False)]:
+            with self.subTest(kernel=kernel, code=code):
+                (self.host / "calls").write_text("")
+                (self.host / "kernel").write_text(kernel)
+                (self.host / "raw.error").write_text(code)
+                (self.host / "admin.error").write_text("77")
+                result = self.install(success=False)
+                calls = (self.host / "calls").read_text()
+                self.assertIn("SO_MARK", result.stderr)
+                self.assertEqual("CAP_NET_ADMIN" in calls, try_admin)
+                self.assertNotRegex(calls, r"(?m)^(start|restart|stop|disable|enable) ")
+                self.assertEqual(self.config.read_bytes(), original)
+                self.assertFalse((self.app / "race.py").exists())
+
     def test_existing_relay_preferences(self):
         self.install()
         (self.app / ".race-paused").touch()
@@ -188,7 +238,9 @@ class UpgradeTests(unittest.TestCase):
 
     def test_failed_fresh_relay_start_can_retry(self):
         (self.host / "zapret2-race.fail").touch()
-        self.install(success=False)
+        result = self.install(success=False)
+        self.assertLess(result.stderr.index("relay start error from journal"),
+                        result.stderr.index("Установка прервана"))
         self.assertFalse(self.app.exists())
         self.assertFalse(self.ctl.exists())
         self.assertFalse(self.unit.exists())

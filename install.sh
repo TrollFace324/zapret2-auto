@@ -34,6 +34,18 @@ managed_relay() {
     [[ -f $relay_unit && ! -L $relay_unit ]] && grep -qx '# Managed by zapret2-auto' "$relay_unit"
 }
 
+start_relay() {
+    local action=$1
+    if systemctl "$action" "$relay" && systemctl is-active --quiet "$relay"; then
+        return 0
+    fi
+    # Capture the actual reason before rollback removes the unit and its status.
+    echo "Не удалось запустить $relay. Ниже последние сообщения службы." >&2
+    journalctl -b -u "$relay" -n 25 --no-pager -o cat >&2 || :
+    systemctl show "$relay" -p Result -p ExecMainStatus -p ExecMainCode >&2 || :
+    return 1
+}
+
 # Use a sibling temporary file even when /usr/local, /etc and /opt are separate mounts.
 replace_file() {
     local src=$1 dest=$2
@@ -91,6 +103,9 @@ rollback() {
         echo "Не всё удалось восстановить. Проверь службы и резервную копию $backup." >&2
         return 1
     fi
+    if [[ $mode != fresh ]] && (( main_active )) && systemctl is-active --quiet zapret2.service; then
+        echo 'Прежняя установка восстановлена. Основная служба zapret2 активна.' >&2
+    fi
 }
 
 cleanup() {
@@ -127,7 +142,7 @@ dependencies() {
             die "Установи пакеты и повтори запуск — ${packages[*]}"
         fi
     fi
-    for cmd in nft ip tar gzip curl sha256sum awk sed grep readlink cmp /usr/bin/python3; do
+    for cmd in nft ip tar gzip curl sha256sum awk sed grep readlink cmp systemd-run /usr/bin/python3; do
         has "$cmd" || die "Отсутствует команда $cmd"
     done
 }
@@ -257,8 +272,44 @@ CHECK
     chmod 0755 "$1/healthcheck"
 }
 
+probe_mark() {
+    # Test the kernel's actual SO_MARK check on an unconnected socket. Mirror the
+    # service's dynamic user and grant exactly one capability to the short-lived probe.
+    systemd-run --quiet --collect --wait --pipe -p DynamicUser=yes -p NoNewPrivileges=yes \
+        -p "AmbientCapabilities=$1" -p "CapabilityBoundingSet=$1" -p RuntimeMaxSec=10 \
+        /usr/bin/python3 -I -B -c 'import socket, sys
+with socket.socket() as sock:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x005a3201)
+    except PermissionError:
+        sys.exit(77)' </dev/null >/dev/null
+}
+
+relay_capability() {
+    local rc kernel
+    if probe_mark CAP_NET_RAW; then
+        echo CAP_NET_RAW
+        return
+    else
+        rc=$?
+    fi
+    # Only a denied SO_MARK on pre-5.17 kernels warrants testing NET_ADMIN.
+    # Some older vendor kernels already support NET_RAW via a backport.
+    kernel=$(uname -r)
+    if (( rc == 77 )) && [[ $kernel =~ ^([0-9]+)\.([0-9]+) ]] &&
+        (( BASH_REMATCH[1] < 5 || (BASH_REMATCH[1] == 5 && BASH_REMATCH[2] < 17) )); then
+        if probe_mark CAP_NET_ADMIN; then
+            echo "Ядро $kernel требует CAP_NET_ADMIN для SO_MARK. Применяю это право только к реле." >&2
+            echo CAP_NET_ADMIN
+            return
+        fi
+    fi
+    die "Не удалось проверить SO_MARK через systemd на ядре $kernel. Проверь доступные сетевые права. Службы не изменены."
+}
+
 write_relay_unit() {
-    cat > "$1" <<'UNIT'
+    local capability=${2:-CAP_NET_RAW}
+    cat > "$1" <<UNIT
 # Managed by zapret2-auto
 [Unit]
 Description=Local googlevideo TLS relay
@@ -271,8 +322,8 @@ ExecStart=/usr/bin/python3 -I -B /opt/zapret2/race.py
 Restart=on-failure
 RestartSec=3
 DynamicUser=yes
-AmbientCapabilities=CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=$capability
+CapabilityBoundingSet=$capability
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -300,7 +351,7 @@ readonly unit=zapret2.service
 readonly relay=zapret2-race.service
 readonly relay_unit=/etc/systemd/system/$relay
 HEADER
-        declare -f die youtube_rules render_client managed_relay
+        declare -f die youtube_rules render_client managed_relay start_relay
         cat <<'CONTROL'
 
 set_youtube() (
@@ -350,7 +401,7 @@ enable_race() (
     systemctl is-active --quiet "$unit" || die 'Сначала запусти zapret2 start.'
     if ! systemctl is-active --quiet "$relay"; then
         trap 'systemctl stop "$relay" || :' EXIT
-        systemctl start "$relay"
+        start_relay start
     fi
     set_youtube on
     "$root/healthcheck"
@@ -515,6 +566,7 @@ inspect_install() {
 }
 
 prepare_relay() {
+    local capability
     if [[ -f $root/race.py ]] && printf '%s  %s\n' "$race_digest" "$root/race.py" | sha256sum -c --status -; then
         cp -- "$root/race.py" "$stage/race.py"
     else
@@ -530,7 +582,8 @@ if sys.version_info < (3, 9) or not hasattr(socket, "SO_MARK"):
     sys.exit("Нужен Python 3.9+ с SO_MARK.")
 with open(sys.argv[1], "rb") as f:
     compile(f.read(), sys.argv[1], "exec")' "$stage/race.py"
-    write_relay_unit "$stage/relay"
+    capability=$(relay_capability)
+    write_relay_unit "$stage/relay" "$capability"
 }
 
 prepare_release() {
@@ -631,12 +684,11 @@ install_client() {
     if (( relay_active )); then
         if (( ! had_relay )) || ! systemctl is-active --quiet "$relay"; then
             relay_touched=1
-            systemctl start "$relay"
+            start_relay start
         elif (( restart_relay )); then
             relay_touched=1
-            systemctl restart "$relay"
+            start_relay restart
         fi
-        systemctl is-active --quiet "$relay"
     fi
     if (( ! had_relay && relay_enabled )); then
         relay_touched=1
