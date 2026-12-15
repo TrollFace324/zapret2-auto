@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -247,14 +248,27 @@ def isolated():
     group.rmdir()
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if sys.argv[1:] == ["--private-network"]:
+def run_private():
+    if os.geteuid():
+        raise SystemExit("Run --private-network as root.")
+    # PrivateTmp hides checkouts under both /tmp and /var/tmp. Give the
+    # transient unit a self-contained snapshot without exposing either tree.
+    with tempfile.TemporaryDirectory(prefix="zapret2-test-", dir="/run") as tmp:
+        snapshot = Path(tmp)
+        (snapshot / "tests").mkdir()
+        for name in ("race.py", "transparent.py", "tests/netns.py"):
+            shutil.copyfile(HERE.parents[1] / name, snapshot / name)
         command_args = ["systemd-run", "--quiet", "--collect", "--wait", "--pipe",
                         "--unit=zapret2-test-" + str(os.getpid()), "-p", "PrivateNetwork=yes",
                         "-p", "Delegate=yes", "-p", "RuntimeMaxSec=55", "-p", "PrivateTmp=yes",
-                        sys.executable, "-IBu", str(HERE), "--inside"]
-        sys.exit(subprocess.run(command_args, timeout=65).returncode)
+                        sys.executable, "-IBu", str(snapshot / "tests/netns.py"), "--inside"]
+        return subprocess.run(command_args, timeout=65).returncode
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if sys.argv[1:] == ["--private-network"]:
+        sys.exit(run_private())
     elif sys.argv[1:] == ["--inside"]:
         isolated()
     elif sys.argv[1:] == ["--origin"] and not os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"):

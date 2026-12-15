@@ -77,6 +77,9 @@ check active enabled on
 zapret2 stop
 zapret2 youtube off
 check inactive enabled off
+# The preceding restart tests have already used four starts. Clear systemd's
+# counter only after checking a clean stop, before the next independent case.
+systemctl reset-failed zapret2.service
 zapret2 start
 check active enabled off
 zapret2 off
@@ -90,6 +93,7 @@ bash ./install.sh
 check inactive disabled off
 [[ $(sha256sum "$config") == "$hash" ]]
 grep -qx '# user settings' "$config"
+systemctl reset-failed zapret2.service zapret2-transparent.service
 zapret2 start
 check active disabled off
 zapret2 youtube on
