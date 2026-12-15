@@ -38,10 +38,17 @@ check() {
     fi
 }
 
-bash ./install.sh
+bash <(cat ./install.sh)
 check active enabled on
+systemctl is-active --quiet zapret2-race
+systemctl is-enabled --quiet zapret2-race
+[[ -f /run/zapret2-race.ready ]]
+zapret2 race status | grep -F 'три параллельные'
 hash=$(sha256sum "$config")
 pid=$(cat /run/nfqws2_1.pid)
+relay_pid=$(systemctl show -p MainPID --value zapret2-race)
+bash <(cat ./install.sh)
+[[ $(systemctl show -p MainPID --value zapret2-race) == "$relay_pid" ]]
 for flag in --node --client --youtube --no-youtube --unknown; do
     if bash ./install.sh "$flag" </dev/null; then
         echo "Установщик принял недопустимый флаг $flag" >&2
@@ -81,6 +88,19 @@ zapret2 youtube on
 check active disabled on
 zapret2 on
 check active enabled on
+zapret2 race off | grep -F 'одно соединение'
+bash ./install.sh
+zapret2 race status | grep -F 'одно соединение'
+zapret2 race on | grep -F 'три параллельные'
+zapret2 youtube off
+[[ ! -e /run/zapret2-race.ready ]]
+zapret2 race status | grep -F 'одно соединение'
+zapret2 youtube on
+zapret2 race status | grep -F 'три параллельные'
+zapret2 race stop
+[[ $(systemctl is-active zapret2-race || :) == inactive ]]
+[[ $(systemctl is-enabled zapret2-race || :) == disabled ]]
 zapret2 off
 check inactive disabled on
+[[ ! -e /run/zapret2-race.ready ]]
 echo PASS

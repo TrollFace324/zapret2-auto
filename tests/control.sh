@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Exercise the installed CLI in a scratch directory with a fake service manager.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck disable=SC1090
+source <(sed '/^main "\$@"/,$d' install.sh)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export TEST_ROOT=$tmp
+write_control "$tmp/cli"
+write_checks "$tmp"
+bash -n "$tmp/healthcheck"
+sed -i -e "s|/opt/zapret2|$tmp|g" -e "s|/run/zapret2-|$tmp/zapret2-|g" \
+    -e "s|/etc/systemd/system/|$tmp/|g" -e 's/(( EUID != 0 ))/false/' \
+    -e "s|^export PATH=|export PATH=$tmp:|" "$tmp/cli"
+cat > "$tmp/systemctl" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+cd "$TEST_ROOT"
+echo "$*" >> calls
+case "$1" in
+    show) echo not-found ;;
+    is-active)
+        if [[ ${!#} == zapret2.service || -f active ]]; then echo active; else echo inactive; exit 3; fi ;;
+    is-enabled) [[ -f enabled ]] ;;
+    start|restart)
+        if [[ $2 == zapret2-race.service ]]; then
+            [[ ! -f fail-bind ]] || exit 8
+            touch active
+        elif [[ -f fail-config ]]; then
+            rm fail-config
+            exit 9
+        fi ;;
+    enable) touch enabled ;;
+    disable) rm -f enabled active ;;
+    stop) rm -f active ;;
+    daemon-reload|reset-failed) ;;
+    *) exit 30 ;;
+esac
+STUB
+cat > "$tmp/healthcheck" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+cd "$TEST_ROOT"
+if grep -q '^--filter-tcp=443 --filter-mark=' config; then
+    touch zapret2-race.ready
+else
+    rm -f zapret2-race.ready
+fi
+STUB
+chmod +x "$tmp/systemctl" "$tmp/healthcheck"
+printf 'MODE_FILTER=none\nNFQWS2_OPT="base"\n' > "$tmp/config"
+cp "$tmp/config" "$tmp/original"
+test_unit=$tmp/zapret2-race.service
+cli=$tmp/cli
+
+# The CLI controls an already installed relay and must leave an unrelated unit alone.
+echo 'unrelated service' > "$test_unit"
+if "$cli" race stop 2>/dev/null; then exit 1; fi
+if "$cli" race on 2>/dev/null; then exit 1; fi
+write_relay_unit "$test_unit"
+cp race.py "$tmp/race.py"
+for failure in fail-bind fail-config; do
+    touch "$tmp/$failure"
+    if "$cli" race on 2>/dev/null; then exit 1; fi
+    cmp "$tmp/original" "$tmp/config"
+    [[ ! -e $tmp/enabled && ! -e $tmp/active ]]
+    rm -f "$tmp/$failure"
+done
+
+"$cli" race on | grep 'три параллельные'
+cmp race.py "$tmp/race.py"
+[[ -f $tmp/enabled && -f $tmp/active ]]
+[[ $(grep -c -- '--filter-mark=' "$tmp/config") == 3 ]]
+if command -v systemd-analyze >/dev/null; then systemd-analyze verify "$test_unit"; fi
+"$cli" race off | grep 'одно соединение'
+"$cli" race on | grep 'три параллельные'
+if grep -qx 'restart zapret2-race.service' "$tmp/calls"; then exit 1; fi
+"$cli" youtube off
+"$cli" race status | grep 'одно соединение'
+cmp "$tmp/original" "$tmp/config"
+"$cli" youtube on
+"$cli" race status | grep 'три параллельные'
+"$cli" race stop
+[[ ! -e $tmp/enabled && ! -e $tmp/active ]]
+echo PASS
