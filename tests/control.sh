@@ -113,12 +113,18 @@ if "$cli" race on extra 2>/dev/null; then exit 1; fi
 [[ ! -e $tmp/.race-first-reply ]]
 "$cli" race first-reply on | grep '900 мс'
 [[ -f $tmp/.race-first-reply ]]
+[[ ! -e $tmp/.race-reuse ]]
+"$cli" race first-reply extended | grep 'после простоя включена'
+[[ -f $tmp/.race-first-reply && -f $tmp/.race-reuse ]]
+"$cli" race first-reply on >/dev/null
+[[ -f $tmp/.race-first-reply && ! -e $tmp/.race-reuse ]]
+"$cli" race first-reply extended >/dev/null
 "$cli" race status | grep '900 мс'
 "$cli" race off | grep 'одно соединение'
 "$cli" race on | grep 'три параллельные'
 "$cli" race first-reply | grep '900 мс'
 "$cli" race first-reply off | grep 'выключено'
-[[ ! -e $tmp/.race-first-reply ]]
+[[ ! -e $tmp/.race-first-reply && ! -e $tmp/.race-reuse ]]
 if grep -qx 'restart zapret2-race.service' "$tmp/calls"; then exit 1; fi
 "$cli" youtube off
 "$cli" race status | grep 'одно соединение'

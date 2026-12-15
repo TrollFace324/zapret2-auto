@@ -184,6 +184,7 @@ class UpgradeTests(unittest.TestCase):
     def test_running_relay_update_only_restarts_relay_once(self):
         self.install()
         self.assertFalse((self.app / ".race-first-reply").exists())
+        self.assertFalse((self.app / ".race-reuse").exists())
         (self.app / ".race-first-reply").touch()
         previous = self.config.read_bytes()
         (self.app / "race.py").write_text("# previous relay\n")
@@ -342,10 +343,12 @@ class UpgradeTests(unittest.TestCase):
     def test_keep_first_reply_preference_across_core_upgrade(self):
         self.old_client("v1.0.8")
         (self.app / ".race-first-reply").touch()
+        (self.app / ".race-reuse").touch()
         (self.app / ".transparent-off").touch()
         self.install()
         self.check_active()
         self.assertTrue((self.app / ".race-first-reply").is_file())
+        self.assertTrue((self.app / ".race-reuse").is_file())
         self.assertTrue((self.app / ".transparent-off").is_file())
 
     def test_upgrade_older_installer(self):
