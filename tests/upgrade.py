@@ -185,6 +185,7 @@ class UpgradeTests(unittest.TestCase):
         self.install()
         self.assertFalse((self.app / ".race-first-reply").exists())
         self.assertFalse((self.app / ".race-reuse").exists())
+        self.assertFalse((self.app / ".race-preconnect").exists())
         (self.app / ".race-first-reply").touch()
         previous = self.config.read_bytes()
         (self.app / "race.py").write_text("# previous relay\n")
@@ -344,11 +345,13 @@ class UpgradeTests(unittest.TestCase):
         self.old_client("v1.0.8")
         (self.app / ".race-first-reply").touch()
         (self.app / ".race-reuse").touch()
+        (self.app / ".race-preconnect").touch()
         (self.app / ".transparent-off").touch()
         self.install()
         self.check_active()
         self.assertTrue((self.app / ".race-first-reply").is_file())
         self.assertTrue((self.app / ".race-reuse").is_file())
+        self.assertTrue((self.app / ".race-preconnect").is_file())
         self.assertTrue((self.app / ".transparent-off").is_file())
 
     def test_upgrade_older_installer(self):

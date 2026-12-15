@@ -116,15 +116,21 @@ if "$cli" race on extra 2>/dev/null; then exit 1; fi
 [[ ! -e $tmp/.race-reuse ]]
 "$cli" race first-reply extended | grep 'после простоя включена'
 [[ -f $tmp/.race-first-reply && -f $tmp/.race-reuse ]]
+[[ ! -e $tmp/.race-preconnect ]]
+"$cli" race first-reply preconnect | grep 'Заранее открытые'
+[[ -f $tmp/.race-preconnect && -f $tmp/.race-reuse && -f $tmp/.race-first-reply ]]
+"$cli" race first-reply extended | grep 'после простоя включена'
+[[ ! -e $tmp/.race-preconnect && -f $tmp/.race-reuse ]]
 "$cli" race first-reply on >/dev/null
 [[ -f $tmp/.race-first-reply && ! -e $tmp/.race-reuse ]]
-"$cli" race first-reply extended >/dev/null
+"$cli" race first-reply preconnect >/dev/null
 "$cli" race status | grep '900 мс'
 "$cli" race off | grep 'одно соединение'
 "$cli" race on | grep 'три параллельные'
 "$cli" race first-reply | grep '900 мс'
+"$cli" race first-reply status | grep 'Заранее открытые'
 "$cli" race first-reply off | grep 'выключено'
-[[ ! -e $tmp/.race-first-reply && ! -e $tmp/.race-reuse ]]
+[[ ! -e $tmp/.race-first-reply && ! -e $tmp/.race-reuse && ! -e $tmp/.race-preconnect ]]
 if grep -qx 'restart zapret2-race.service' "$tmp/calls"; then exit 1; fi
 "$cli" youtube off
 "$cli" race status | grep 'одно соединение'
