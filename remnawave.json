@@ -1,0 +1,23 @@
+{
+  "outbounds": [
+    {
+      "tag": "YT-RACE",
+      "protocol": "socks",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 19083
+      }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "network": "tcp",
+        "port": "443",
+        "domain": ["domain:googlevideo.com"],
+        "outboundTag": "YT-RACE"
+      }
+    ]
+  }
+}
