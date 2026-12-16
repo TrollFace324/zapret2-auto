@@ -139,7 +139,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabling_at_runtime_does_not_reset_an_old_socket(self):
         g = self.extended()
-        g.enabled = lambda initial, late: initial
+        g.enabled = lambda initial, late, startup: initial
         g.last_io -= 2
         g.observe(False, 4500)
         g.expire()
@@ -234,7 +234,211 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
             self.guard.expire()
         self.abort.assert_called_once_with()
 
-    async def relay(self, enabled, racing, reply, reuse=False, preconnect=False, late=False):
+    def starting(self):
+        g = race.FirstReply(self.local, self.abort, HOST, IP, reuse=True, preconnect=True, startup=True)
+        self.addCleanup(g.stop)
+        g.observe(False, 1950)
+        g.observe(True, 1400)
+        g.last_io -= 2.1
+        self.assertIsNone(g.timer)
+        return g
+
+    async def test_startup_second_burst_only_after_quiet(self):
+        g = self.starting()
+        g.observe(False, 1500)
+        self.assertIsNone(g.timer)
+        g.observe(False, 2068)
+        self.assertAlmostEqual(g.timer.when() - g.startup_start, race.STARTUP_TIMEOUT, places=2)
+        with self.assertLogs(level="WARNING") as logs:
+            g.expire()
+        self.assertIn("startup_timeout wait_ms=1500", logs.output[-1])
+        self.assertNotIn(HOST, logs.output[-1])
+        self.abort.assert_called_once_with()
+        self.assertIn((HOST, IP), race.HISTORY.failures)
+
+    async def test_startup_rejects_small_or_scattered_control_frames(self):
+        g = self.starting()
+        g.observe(False, 2047)
+        self.assertIsNone(g.timer)
+        g.burst -= 1
+        g.observe(False, 1000)
+        self.assertIsNone(g.timer)
+        g.observe(True, 300)
+        g.observe(False, 3568)
+        self.assertIsNone(g.timer)
+        self.abort.assert_not_called()
+
+    async def test_startup_first_byte_cancels_then_real_media_returns_to_reuse(self):
+        g = self.starting()
+        g.observe(False, 3568)
+        timer = g.timer
+        with self.assertLogs(level="INFO") as logs:
+            g.observe(True, 1)
+        self.assertIn("startup_reply", logs.output[-1])
+        self.assertTrue(timer.cancelled())
+        self.assertIsNone(g.startup_start)
+        g.last_io -= 2
+        g.observe(False, 3568)
+        self.assertIsNotNone(g.startup_start)
+        g.observe(True, race.MEDIA_BYTES)
+        g.last_io -= 2
+        g.observe(False, 1200)
+        self.assertIsNone(g.startup_start)
+        self.assertAlmostEqual(g.timer.when() - g.loop.time(), race.FIRST_REPLY_TIMEOUT, places=2)
+        self.abort.assert_not_called()
+
+    async def test_startup_timer_can_be_disarmed_live(self):
+        g = self.starting()
+        g.enabled = race.reply_limit_enabled
+        g.observe(False, 3568)
+        with (patch.object(race, "race_enabled", return_value=True),
+              patch.object(race.os.path, "isfile", side_effect=lambda f: f != race.STARTUP_FLAG)):
+            self.assertTrue(race.reply_limit_enabled(False, True))
+            self.assertFalse(race.reply_limit_enabled(False, False, True))
+            g.expire()
+        self.abort.assert_not_called()
+        self.assertFalse(race.HISTORY.failures)
+
+    async def test_followup_checks_size_and_edge_against_socket_age(self):
+        history = race.VideoHistory()
+        history.remember(history.followups, HOST, (10, IP, 3566))
+        for host, ip, size, opened in [(HOST, IP, 3565, 6), (HOST, IP, 3566, 11),
+                                        (HOST, "192.0.2.2", 3566, 6), ("other", IP, 3566, 6)]:
+            self.assertIsNone(history.followup_delay(host, ip, size, opened, 11))
+        delay = history.followup_delay(HOST, IP, 3566, 6, 11)
+        self.assertAlmostEqual(delay, 2.02)
+        self.assertIsNone(history.followup_delay(HOST, IP, 3566, 6, 11))
+        history.remember(history.followups, HOST, (10, IP, 3566))
+        self.assertIsNone(history.followup_delay(HOST, IP, 3566, 6, 13))
+        self.assertFalse(history.followups)
+
+    async def test_followup_preserves_grace_and_cannot_chain(self):
+        first = self.starting()
+        retry = self.starting()
+        first.observe(True, race.MEDIA_BYTES)
+        first.last_io -= 5
+        first.observe(False, 3555)
+        with self.assertLogs(level="WARNING"):
+            first.expire()
+        when = race.HISTORY.retries[HOST]
+        retry.observe(False, 3555)
+        self.assertGreaterEqual(retry.timer.when(), when + race.RETRY_GRACE)
+        self.assertFalse(race.HISTORY.followups)
+        race.HISTORY.retries[HOST] -= 4
+        with self.assertLogs(level="WARNING") as logs:
+            retry.expire()
+        self.assertIn("followup_timeout", logs.output[-1])
+        self.assertEqual(self.abort.call_count, 2)
+        self.assertFalse(race.HISTORY.followups)
+
+    async def test_followup_after_address_change_and_tls_ticket(self):
+        then = self.guard.loop.time() - 1.4
+        race.HISTORY.timeout(HOST, "2001:db8::1", then, watch_size=3540)
+        g = race.FirstReply(self.local, self.abort, HOST, IP, reuse=True, preconnect=True, startup=True)
+        self.addCleanup(g.stop)
+        g.observe(False, 64)
+        g.observe(True, 4877)
+        g.observe(False, 3540)
+        self.assertIsNotNone(g.followup)
+        self.assertGreaterEqual(g.timer.when(), then + race.RETRY_GRACE)
+        with self.assertLogs(level="INFO") as logs:
+            g.observe(True, 203)
+        self.assertIn("followup_reply", logs.output[-1])
+        self.assertIsNone(g.timer)
+        self.abort.assert_not_called()
+
+    async def test_followup_new_edge_coalesced_with_end_of_handshake(self):
+        then = self.guard.loop.time() - 1.4
+        race.HISTORY.timeout(HOST, "2001:db8::1", then, watch_size=3560)
+        for size in (3559, 3560 + race.FRESH_OVERHEAD + 1):
+            self.assertIsNone(race.HISTORY.followup_delay(HOST, IP, size, then + 1, then + 1.3))
+        g = race.FirstReply(self.local, self.abort, HOST, IP, reuse=True, preconnect=True, startup=True)
+        self.addCleanup(g.stop)
+        g.observe(False, 3560 + 64)
+        self.assertIsNotNone(g.followup)
+        self.assertGreaterEqual(g.timer.when(), then + race.RETRY_GRACE)
+        g.observe(True, 12)
+        self.assertIsNone(g.timer)
+        self.abort.assert_not_called()
+
+    async def test_followup_split_across_reads_replaces_shorter_reuse_timer(self):
+        first = self.starting()
+        retry = self.starting()
+        for g in (first, retry):
+            g.observe(True, race.MEDIA_BYTES)
+            g.last_io -= 2
+        first.observe(False, 1321)
+        first.observe(False, 2283)
+        self.assertEqual(first.sent, 3604)
+        with self.assertLogs(level="WARNING"):
+            first.expire()
+        when = race.HISTORY.retries[HOST]
+        retry.observe(False, 1321)
+        short = retry.timer
+        self.assertIsNotNone(short)
+        retry.candidate = (retry.candidate[0] - 0.18, 1321)
+        retry.observe(False, 2283)
+        self.assertTrue(short.cancelled())
+        self.assertGreaterEqual(retry.timer.when(), when + race.RETRY_GRACE)
+        self.assertEqual(retry.sent, 3604)
+        retry.observe(True, 1)
+        self.assertIsNone(retry.timer)
+        self.abort.assert_called_once_with()
+
+    async def test_followup_no_accumulation_across_gaps_or_incoming_data(self):
+        for response in (True, False):
+            retry = self.starting()
+            race.HISTORY.remember(race.HISTORY.followups, HOST, (retry.loop.time(), IP, 3604))
+            retry.observe(False, 1321)
+            if response:
+                retry.observe(True, 1)
+            else:
+                retry.candidate = (retry.candidate[0] - 0.35, 1321)
+            retry.observe(False, 2283)
+            self.assertIsNone(retry.followup)
+            self.assertIn(HOST, race.HISTORY.followups)
+        self.abort.assert_not_called()
+
+    async def test_followup_ignored_when_startup_was_disabled_after_arming(self):
+        g = self.starting()
+        race.HISTORY.remember(race.HISTORY.followups, HOST, (g.loop.time(), IP, 3555))
+        g.observe(False, 3555)
+        self.assertIsNotNone(g.followup)
+        g.enabled = race.reply_limit_enabled
+        with (patch.object(race, "race_enabled", return_value=True),
+              patch.object(race.os.path, "isfile", side_effect=lambda f: f != race.STARTUP_FLAG)):
+            g.expire()
+        self.abort.assert_not_called()
+        self.assertFalse(race.HISTORY.failures)
+
+    async def test_followup_is_not_part_of_preconnect_mode(self):
+        then = self.guard.loop.time() - 1
+        race.HISTORY.timeout(HOST, "2001:db8::1", then, watch_size=3540)
+        g = self.preconnected(pause=0.1)
+        g.observe(False, 3540)
+        self.assertIsNone(g.timer)
+        self.assertIn(HOST, race.HISTORY.followups)
+        race.HISTORY.groups(HOST, [], then + race.RETRY_GRACE)
+        self.assertFalse(race.HISTORY.followups)
+
+    async def test_followup_on_established_download_is_cancelled_by_one_byte(self):
+        retry = self.starting()
+        retry.observe(True, race.MEDIA_BYTES)
+        retry.last_io -= 2
+        now = retry.loop.time()
+        retry.start -= 9
+        race.HISTORY.remember(race.HISTORY.followups, HOST, (now - 2, IP, 3566))
+        retry.observe(False, 3566)
+        self.assertAlmostEqual(retry.followup, race.STARTUP_TIMEOUT)
+        timer = retry.timer
+        with self.assertLogs(level="INFO") as logs:
+            retry.observe(True, 1)
+        self.assertIn("followup_reply", logs.output[-1])
+        self.assertTrue(timer.cancelled())
+        self.assertIsNone(retry.followup)
+        self.abort.assert_not_called()
+
+    async def relay(self, enabled, racing, reply, reuse=False, preconnect=False, late=False, startup=False):
         peer = asyncio.get_running_loop().create_future()
 
         def accept(reader, writer):
@@ -262,7 +466,9 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(race, "race_enabled", return_value=racing),
                 patch.object(race, "negotiate", negotiate),
                 patch.object(race.os.path, "isfile", side_effect=lambda path:
-                             {race.REUSE_FLAG: reuse, race.PRECONNECT_FLAG: preconnect}.get(path, enabled)),
+                             {race.REUSE_FLAG: reuse, race.PRECONNECT_FLAG: preconnect,
+                              race.STARTUP_FLAG: startup}.get(path, enabled)),
+                patch.object(race, "STARTUP_TIMEOUT", 0.1),
                 patch.object(race, "FIRST_REPLY_TIMEOUT", 0.08),
                 patch.object(race, "PRECONNECT_IDLE", 0.03),
                 patch.object(race, "PRECONNECT_TIMEOUT", 0.09),
@@ -275,7 +481,7 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
                 sender.write(first)
                 self.assertEqual(await bounded(reader.readexactly(len(first))), first)
                 if reuse:
-                    data = b"v" * (948 if late else race.MEDIA_BYTES)
+                    data = b"v" * (948 if late or startup else race.MEDIA_BYTES)
                     writer.write(data)
                     self.assertEqual(await bounded(client.readexactly(len(data))), data)
                     await asyncio.sleep(.06)
@@ -319,6 +525,14 @@ class FirstReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preconnect_first_byte_preserves_the_tunnel(self):
         await self.relay(True, True, True, reuse=True, preconnect=True, late=True)
+
+    async def test_startup_silent_reuse_closes_both_ends(self):
+        with self.assertLogs(level="WARNING") as logs:
+            await self.relay(True, True, False, reuse=True, preconnect=True, startup=True)
+        self.assertIn("startup_timeout wait_ms=100", logs.output[-1])
+
+    async def test_startup_response_keeps_both_ends(self):
+        await self.relay(True, True, True, reuse=True, preconnect=True, startup=True)
 
     async def test_extended_without_preconnect_still_leaves_late_first_upload_alone(self):
         await self.relay(True, True, False, reuse=True, late=True)

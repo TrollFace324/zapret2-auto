@@ -34,6 +34,10 @@ REUSE_FLAG = "/opt/zapret2/.race-reuse"
 PRECONNECT_FLAG = "/opt/zapret2/.race-preconnect"
 PRECONNECT_IDLE = 3.0
 PRECONNECT_TIMEOUT = 2.0
+STARTUP_FLAG = "/opt/zapret2/.race-startup"
+STARTUP_TIMEOUT = 1.5
+STARTUP_BYTES = 2048
+FRESH_OVERHEAD = 128
 REQUEST_BYTES = 1024
 BURST_WINDOW = 0.25
 FAILURE_TTL = 60.0
@@ -247,6 +251,7 @@ class VideoHistory:
     def __init__(self):
         self.failures = OrderedDict()
         self.retries = OrderedDict()
+        self.followups = OrderedDict()
 
     @staticmethod
     def remember(table, key, now):
@@ -255,13 +260,35 @@ class VideoHistory:
         if len(table) > HISTORY_LIMIT:
             table.popitem(last=False)
 
-    def timeout(self, host, ip, now, *, reset=True):
+    def timeout(self, host, ip, now, *, reset=True, watch_size=None):
         """Give a player's immediate retry a grace period on this hostname only."""
         self.remember(self.failures, (host, ip), now)
         if not reset or now - self.retries.get(host, -float("inf")) < RETRY_GRACE:
             return False
         self.remember(self.retries, host, now)
+        self.followups.pop(host, None)
+        if watch_size is not None:
+            self.remember(self.followups, host, (now, ip, watch_size))
         return True
+
+    def followup_delay(self, host, ip, sent, started, now):
+        # A player can retry on an existing socket or reconnect to a new IP.
+        # Byte counts are only a hint. Never shorten grace or chain retries.
+        last = self.followups.get(host)
+        if last is None:
+            return None
+        when, address, size = last
+        if now - when >= RETRY_GRACE:
+            del self.followups[host]
+            return None
+        reused = started < when and ip == address and size == sent
+        # A first read on the alternate address can also include the end of
+        # the TLS handshake. Keep the tolerance one-sided and tightly bounded.
+        reconnected = started >= when and ip != address and 0 <= sent - size <= FRESH_OVERHEAD
+        if not (reused or reconnected):
+            return None
+        del self.followups[host]
+        return max(STARTUP_TIMEOUT, RETRY_GRACE - (now - when) + 0.02)
 
     def received(self, host, ip, started):
         key = (host, ip)
@@ -274,6 +301,8 @@ class VideoHistory:
         for table, ttl in ((self.failures, FAILURE_TTL), (self.retries, RETRY_GRACE)):
             while table and now - next(iter(table.values())) >= ttl:
                 table.popitem(last=False)
+        while self.followups and now - next(iter(self.followups.values()))[0] >= RETRY_GRACE:
+            self.followups.popitem(last=False)
         fresh, suspect = [], []
         for entry in addresses:
             (suspect if (host, entry[1][0]) in self.failures else fresh).append(entry)
@@ -496,13 +525,18 @@ class FirstReply:
     TLS is opaque. Never arm just because a socket is idle. Distinguish the
     first substantial upload on a preconnected socket from a reused stream.
     """
-    def __init__(self, local, abort, host, ip, reuse=False, enabled=None, *, preconnect=False):
+    def __init__(self, local, abort, host, ip, reuse=False, enabled=None, *, preconnect=False, startup=False):
         self.local = local
         self.abort = abort
         self.host = host
         self.ip = ip
         self.reuse = reuse
         self.preconnect = preconnect and reuse
+        self.startup = startup and self.preconnect
+        self.startup_ready = False
+        self.startup_start = None
+        self.followup = None
+        self.candidate = None
         self.early_bytes = 0
         self.late_start = None
         self.enabled = enabled
@@ -516,6 +550,35 @@ class FirstReply:
         self.received = 0
         self.done = False
 
+    def watch_followup(self, now, gap, size):
+        """A single encrypted upload may span multiple TCP reads."""
+        if self.followup is not None or self.host not in HISTORY.followups:
+            self.candidate = None
+            return False
+        since, total = self.candidate or (now, 0)
+        if now - since > BURST_WINDOW:
+            since, total = now, 0
+        if not total and gap < QUIET_INTERVAL and now - self.start >= RETRY_GRACE:
+            return False
+        total += size
+        self.candidate = (since, total)
+        if total < STARTUP_BYTES:
+            return False
+        delay = HISTORY.followup_delay(self.host, self.ip, total, self.start, now)
+        if delay is None:
+            return False
+        # A leading fragment can already have armed the shorter reuse timer.
+        # Replace it only after matching the full size. Preserve the grace period.
+        self.cancel_timer()
+        self.initial = self.preconnect = False
+        self.sent = total
+        self.early_bytes = max(self.early_bytes, total)
+        self.late_start = None
+        self.followup = delay
+        self.startup_start = now
+        self.timer = self.loop.call_later(delay, self.expire)
+        return True
+
     def observe(self, down, size):
         if self.done:
             return
@@ -526,16 +589,27 @@ class FirstReply:
         gap = now - self.last_io
         self.last_io = now
         if down:
+            self.candidate = None
             if self.received < MEDIA_BYTES:
                 self.received += size
+                # Only a reply following a previous upload qualifies. A quiet
+                # socket or a small reply by itself must never start a timer.
+                self.startup_ready = (self.startup and self.early_bytes >= REQUEST_BYTES
+                                      and self.received < MEDIA_BYTES)
                 if self.received >= MEDIA_BYTES:
                     self.preconnect = False
                     HISTORY.received(self.host, self.ip, self.start)
             if self.late_start is not None:
                 logging.info("preconnect_reply wait_ms=%d ip=%s", (now - self.late_start) * 1000,
                              ipaddress.ip_address(self.ip).version)
+            if self.startup_start is not None:
+                logging.info("%s wait_ms=%d ip=%s",
+                             "followup_reply" if self.followup is not None else "startup_reply",
+                             (now - self.startup_start) * 1000, ipaddress.ip_address(self.ip).version)
             if self.sent or (self.received >= MEDIA_BYTES and (self.initial or not self.reuse)):
                 self.finish_attempt()
+            return
+        if self.startup and self.watch_followup(now, gap, size):
             return
         if self.preconnect:
             # A TLS ticket can end the initial exchange before the player
@@ -550,18 +624,26 @@ class FirstReply:
                 self.finish_attempt()
                 return
         else:
-            if not self.reuse or self.timer is not None:
+            if not self.reuse:
                 return
-            if self.received >= MEDIA_BYTES and gap >= QUIET_INTERVAL:
+            if self.timer is not None:
+                if self.startup and self.burst is not None and now - self.burst <= BURST_WINDOW:
+                    self.sent += size
+                return
+            if (self.received >= MEDIA_BYTES or self.startup_ready) and gap >= QUIET_INTERVAL:
                 self.burst = now
                 self.sent = 0
             # Do not accumulate small control frames over the lifetime of a video.
             if self.burst is None or now - self.burst > BURST_WINDOW:
                 return
         self.sent += size
-        if self.sent >= REQUEST_BYTES and self.timer is None:
+        threshold = STARTUP_BYTES if self.startup_ready else REQUEST_BYTES
+        if self.sent >= threshold and self.timer is None:
             timeout = FIRST_REPLY_TIMEOUT
-            if self.preconnect and not self.initial:
+            if self.startup_ready:
+                self.startup_start = now
+                timeout = STARTUP_TIMEOUT
+            elif self.preconnect and not self.initial:
                 self.late_start = now
                 timeout = PRECONNECT_TIMEOUT
             self.preconnect = False
@@ -573,6 +655,8 @@ class FirstReply:
         self.sent = 0
         self.burst = None
         self.late_start = None
+        self.startup_start = None
+        self.followup = None
         # A small first reply may precede the download. Keep observing until
         # we know a previously silent endpoint has actually delivered data.
         self.done = not self.reuse and self.received >= MEDIA_BYTES
@@ -582,14 +666,24 @@ class FirstReply:
             return
         self.stop()
         late = self.late_start is not None
-        if self.enabled and not self.enabled(self.initial, late):
+        startup = self.startup_start is not None
+        if self.enabled and not self.enabled(self.initial, late, startup):
             return
-        if not HISTORY.timeout(self.host, self.ip, self.loop.time(), reset=self.abort is not None):
+        watch_size = None
+        if self.startup and not self.initial and self.sent >= STARTUP_BYTES and self.followup is None:
+            watch_size = self.sent
+        if not HISTORY.timeout(self.host, self.ip, self.loop.time(), reset=self.abort is not None,
+                               watch_size=watch_size):
             return
         reason = "first_reply_timeout" if self.initial else "reuse_timeout"
-        logging.warning("%s wait_ms=%d ip=%s", "preconnect_timeout" if late else reason,
-                        (PRECONNECT_TIMEOUT if late else FIRST_REPLY_TIMEOUT) * 1000,
-                        ipaddress.ip_address(self.ip).version)
+        timeout = FIRST_REPLY_TIMEOUT
+        if self.followup is not None:
+            reason, timeout = "followup_timeout", self.followup
+        elif startup:
+            reason, timeout = "startup_timeout", STARTUP_TIMEOUT
+        elif late:
+            reason, timeout = "preconnect_timeout", PRECONNECT_TIMEOUT
+        logging.warning("%s wait_ms=%d ip=%s", reason, timeout * 1000, ipaddress.ip_address(self.ip).version)
         # Tell the local Xray client this was a failure. Normal EOF leaves
         # Xray waiting for the other half of the stream. Never reset the CDN.
         sock = self.local.get_extra_info("socket")
@@ -635,10 +729,11 @@ def race_enabled():
     return os.path.isfile("/run/zapret2-race.ready") and not os.path.exists("/opt/zapret2/.race-paused")
 
 
-def reply_limit_enabled(initial, late=False):
+def reply_limit_enabled(initial, late=False, startup=False):
     return (race_enabled() and os.path.isfile(FIRST_REPLY_FLAG)
             and (initial or os.path.isfile(REUSE_FLAG))
-            and (not late or os.path.isfile(PRECONNECT_FLAG)))
+            and (not (late or startup) or os.path.isfile(PRECONNECT_FLAG))
+            and (not startup or os.path.isfile(STARTUP_FLAG)))
 
 
 async def handle(reader, writer, transparent=False):
@@ -654,10 +749,11 @@ async def handle(reader, writer, transparent=False):
         if racing and progress["phase"] != "passthrough":
             reset = os.path.isfile(FIRST_REPLY_FLAG)
             reuse = reset and os.path.isfile(REUSE_FLAG)
+            preconnect = reuse and os.path.isfile(PRECONNECT_FLAG)
             guard = FirstReply(writer, asyncio.current_task().cancel if reset else None,
                                progress["host"], progress["ip"], reuse,
                                reply_limit_enabled if reset else lambda *_: race_enabled(),
-                               preconnect=reuse and os.path.isfile(PRECONNECT_FLAG))
+                               preconnect=preconnect, startup=preconnect and os.path.isfile(STARTUP_FLAG))
         last_io = [time.monotonic()]
         pumps = [asyncio.create_task(pump(reader, output, last_io, guard)),
                  asyncio.create_task(pump(upstream, writer, last_io, guard, down=True))]
