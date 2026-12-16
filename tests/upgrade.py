@@ -157,9 +157,11 @@ class UpgradeTests(unittest.TestCase):
                 (self.host / ("zapret2." + state)).touch()
         self.config.write_text(CONFIG + profile + USER_SETTING)
 
-    def check_active(self):
+    def check_active(self, expected_relay=None):
         self.assertEqual((self.app / ".zapret2-auto").read_text().strip(), "v1.0.9")
-        self.assertEqual((self.app / "race.py").read_bytes(), (REPO / "race.py").read_bytes())
+        if expected_relay is None:
+            expected_relay = (REPO / "race.py").read_bytes()
+        self.assertEqual((self.app / "race.py").read_bytes(), expected_relay)
         self.assertEqual((self.app / "transparent.py").read_bytes(), (REPO / "transparent.py").read_bytes())
         self.assertTrue((self.host / "zapret2-transparent.active").is_file())
         self.assertIn("Wants=zapret2-transparent.service", self.unit.with_name("zapret2-race.service").read_text())
@@ -186,6 +188,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse((self.app / ".race-first-reply").exists())
         self.assertFalse((self.app / ".race-reuse").exists())
         self.assertFalse((self.app / ".race-preconnect").exists())
+        self.assertFalse((self.app / ".race-startup").exists())
         (self.app / ".race-first-reply").touch()
         previous = self.config.read_bytes()
         (self.app / "race.py").write_text("# previous relay\n")
@@ -201,6 +204,30 @@ class UpgradeTests(unittest.TestCase):
         self.install()
         self.check_active()
         self.assertNotRegex(calls.read_text(), r"(?m)^(download|start|restart|stop|disable|enable) ")
+
+    def test_preconnect_update_does_not_opt_in_to_startup(self):
+        self.install()
+        flags = (".race-first-reply", ".race-reuse", ".race-preconnect")
+        for flag in flags:
+            (self.app / flag).touch()
+        (self.app / "race.py").write_text("# previous version with preconnect\n")
+        self.install()
+        self.check_active()
+        self.assertTrue(all((self.app / flag).is_file() for flag in flags))
+        self.assertFalse((self.app / ".race-startup").exists())
+
+    def test_failed_upgrade_keeps_startup_setting_and_previous_relay(self):
+        self.install()
+        flags = (".race-first-reply", ".race-reuse", ".race-preconnect", ".race-startup")
+        for flag in flags:
+            (self.app / flag).touch()
+        relay = self.app / "race.py"
+        previous = b"# existing local version with startup\n"
+        relay.write_bytes(previous)
+        (self.host / "zapret2-race.fail").touch()
+        self.install(success=False)
+        self.assertTrue(all((self.app / flag).is_file() for flag in flags))
+        self.check_active(expected_relay=previous)
 
     def test_ubuntu_515_needs_net_admin(self):
         self.old_client("v1.0.9")
@@ -346,12 +373,14 @@ class UpgradeTests(unittest.TestCase):
         (self.app / ".race-first-reply").touch()
         (self.app / ".race-reuse").touch()
         (self.app / ".race-preconnect").touch()
+        (self.app / ".race-startup").touch()
         (self.app / ".transparent-off").touch()
         self.install()
         self.check_active()
         self.assertTrue((self.app / ".race-first-reply").is_file())
         self.assertTrue((self.app / ".race-reuse").is_file())
         self.assertTrue((self.app / ".race-preconnect").is_file())
+        self.assertTrue((self.app / ".race-startup").is_file())
         self.assertTrue((self.app / ".transparent-off").is_file())
 
     def test_upgrade_older_installer(self):

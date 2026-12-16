@@ -16,9 +16,9 @@ readonly relay=zapret2-race.service
 readonly relay_unit=/etc/systemd/system/$relay
 readonly capture=zapret2-transparent.service
 readonly capture_unit=/etc/systemd/system/$capture
-readonly race_digest=68ba291cd1f203f01a0a76c9a0be608e6527bd83e3c78fae1eb80e840b5a7e23
+readonly race_digest=51d14b4c90fc72ebd818d809fae520c5c599768714fabda892c373acc41c3b33
 readonly transparent_digest=e596221f978508d170c41a97a08ff8f9f169d9e6277bb89bd0ab39f28b65b447
-readonly race_url=https://raw.githubusercontent.com/TrollFace324/zapret2-auto/6b0105ca81a25459fd57b5f125dfee788aeee473/race.py
+readonly race_url=https://raw.githubusercontent.com/TrollFace324/zapret2-auto/8330f9ae0ba8159c27d92d142b433a71970b99d1/race.py
 
 stage=
 backup=
@@ -517,15 +517,20 @@ race_control() {
         on) lock; enable_race; refresh_capture ;;
         first-reply)
             case ${2-status} in
-                on|extended|preconnect|off)
+                on|extended|preconnect|startup|off)
                     lock
                     managed_relay || die 'Локальное реле zapret2-auto не установлено.'
-                    if [[ $2 == preconnect ]]; then
+                    if [[ $2 == startup ]]; then
+                        touch "$root/.race-startup"
+                    else
+                        rm -f -- "$root/.race-startup"
+                    fi
+                    if [[ $2 == preconnect || $2 == startup ]]; then
                         touch "$root/.race-preconnect"
                     else
                         rm -f -- "$root/.race-preconnect"
                     fi
-                    if [[ $2 == extended || $2 == preconnect ]]; then
+                    if [[ $2 == extended || $2 == preconnect || $2 == startup ]]; then
                         touch "$root/.race-reuse"
                     else
                         rm -f -- "$root/.race-reuse"
@@ -566,6 +571,9 @@ race_control() {
             echo 'Повторное использование соединения — проверка после простоя включена.'
             if [[ -f $root/.race-preconnect ]]; then
                 echo 'Заранее открытые соединения — проверка после первой крупной отправки включена (2 с).'
+                if [[ -f $root/.race-startup ]]; then
+                    echo 'Повторная отправка до первых 32 КиБ — проверка включена (1,5 с).'
+                fi
             fi
         fi
     elif [[ ${1-} == first-reply ]]; then
@@ -578,7 +586,7 @@ usage() {
     echo 'zapret2 {on|off|start|stop|restart|status|logs}' >&2
     echo 'zapret2 youtube {on|off|status}' >&2
     echo 'zapret2 race {on|off|stop|status|logs}' >&2
-    echo 'zapret2 race first-reply {on|extended|preconnect|off|status}' >&2
+    echo 'zapret2 race first-reply {on|extended|preconnect|startup|off|status}' >&2
     echo 'zapret2 transparent {on|off|status|logs}' >&2
     exit 2
 }
@@ -775,7 +783,7 @@ prepare_release() {
     else
         # Keep user lists, hooks and local state. The old tree is also retained in full.
         local path
-        for path in .race-paused .race-first-reply .race-reuse .race-preconnect .transparent-off .client-config; do
+        for path in .race-paused .race-first-reply .race-reuse .race-preconnect .race-startup .transparent-off .client-config; do
             if [[ -f $root/$path && ! -L $root/$path ]]; then cp -p -- "$root/$path" "$tree/"; fi
         done
         if [[ -d $root/ipset ]]; then
